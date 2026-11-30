@@ -1776,7 +1776,16 @@ struct Visible {
 
 async fn visible_to(state: &AppState, who: &crate::store::SessionUser) -> Option<Visible> {
     let customer_id = who.customer_id.as_deref()?;
-    let organizations = state.store.fleet_identity().await.unwrap_or_default();
+    // A store that cannot answer shows a scoped login nothing, which is the
+    // safe way to fail and, unlogged, indistinguishable from a 404 for a
+    // camera that belongs to somebody else.
+    let organizations = match state.store.fleet_identity().await {
+        Ok(organizations) => organizations,
+        Err(error) => {
+            warn!(%error, customer_id, "fleet identity could not be read; a scoped login sees nothing");
+            Vec::new()
+        }
+    };
     let mut visible = Visible {
         sites: std::collections::HashSet::new(),
         cameras: std::collections::HashSet::new(),
@@ -4696,6 +4705,14 @@ mod tests {
             ("POST", "/api/v1/sources"),
             ("POST", "/api/v1/cameras/cam-1/recording-policy"),
             ("POST", "/api/v1/cameras/cam-1/clips"),
+            // Each of these makes a gateway dial a camera or a device on a
+            // viewer's say-so, which is operating, not looking.
+            ("POST", "/api/v1/cameras/cam-1/analyze"),
+            ("POST", "/api/v1/cameras/cam-1/recordings"),
+            ("POST", "/api/v1/gateways/gw-1/tunnel"),
+            ("POST", "/api/v1/gateways/gw-1/revoke"),
+            ("POST", "/api/v1/sources/src-1/delete"),
+            ("POST", "/api/v1/events/test"),
             ("GET", "/api/v1/users"),
             ("POST", "/api/v1/plugins/reload"),
             ("POST", "/api/v1/plugins/registrations"),

@@ -186,6 +186,12 @@ impl FakeBrowser {
         Ok(())
     }
 
+    /// Close the peer connection, as a browser does when its tab is closed.
+    pub async fn close(&self) -> anyhow::Result<()> {
+        self.peer.close().await?;
+        Ok(())
+    }
+
     /// Wait until media actually arrives, then let a little more accumulate.
     pub async fn wait_for_media(&self, timeout: std::time::Duration) -> anyhow::Result<Received> {
         tokio::time::timeout(timeout, self.got_media.notified())

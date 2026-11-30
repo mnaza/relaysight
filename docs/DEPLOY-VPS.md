@@ -85,8 +85,11 @@ demo sources stay on the roster until they are removed from the dashboard.
 Add a **viewer** in *People*: a viewer sees the fleet, incidents, alerts,
 health, live video and recordings, and cannot change anything, so it is the
 login to hand out for a demo. Each viewer watching is a session the gateway
-carries and nothing caps how many (`docs/USERS.md`); on the test patterns that
-costs this server CPU and bandwidth, on a real recorder it costs the recorder.
+carries, and a gateway carries four at a time; the fifth viewer is told the
+gateway is full and to try again when one has closed. `LIVE_MAX_SESSIONS` on
+the gateway changes the four. On the test patterns a session costs this server
+CPU and bandwidth, on a real recorder it costs the recorder, so raise it for
+the server and not for a recorder nobody has measured.
 A technician login should not be handed to strangers: it can add sources, and
 a source is an address this server's gateway will dial.
 

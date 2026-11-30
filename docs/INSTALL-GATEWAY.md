@@ -48,6 +48,12 @@ comma-separated, a bare address meaning any port on it. Measured on a developer
 machine with five bridges: sixteen host candidates unpinned, two when pinned to
 the one interface that matters, same video either way (`docs/LIVE.md`).
 
+`LIVE_MAX_SESSIONS` is how many live sessions the gateway carries at once, four
+unless set. Viewers of one camera share one dial, but every session is video
+leaving the site, and sessions on different cameras are different dials, so it
+is the uplink and the recorder's headroom that should decide it, not the
+number of viewers (`docs/LIVE.md`).
+
 ## Where things live
 
 | | |

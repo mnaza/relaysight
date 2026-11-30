@@ -12,6 +12,10 @@
 //! gateway sends and nothing else.
 
 use std::net::SocketAddr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use anyhow::{Context, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -162,6 +166,33 @@ fn packetise(
 pub struct FakeCamera {
     pub url: String,
     task: tokio::task::JoinHandle<()>,
+    counts: Arc<Counts>,
+}
+
+/// What the camera has been asked for, for tests about how often it is dialled.
+#[derive(Default)]
+struct Counts {
+    /// Sessions that got as far as PLAY.
+    plays: AtomicUsize,
+    /// Of those, the ones still streaming.
+    streaming: AtomicUsize,
+}
+
+/// Counts a session as streaming for as long as it is held.
+struct Streaming(Arc<Counts>);
+
+impl Streaming {
+    fn start(counts: &Arc<Counts>) -> Self {
+        counts.plays.fetch_add(1, Ordering::SeqCst);
+        counts.streaming.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counts))
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        self.0.streaming.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl FakeCamera {
@@ -169,6 +200,22 @@ impl FakeCamera {
     /// are left alone; what stops is anyone new getting in.
     pub fn unplug(&self) {
         self.task.abort();
+    }
+
+    /// How many sessions have been played since the camera started.
+    pub fn plays(&self) -> usize {
+        self.counts.plays.load(Ordering::SeqCst)
+    }
+
+    /// How many are streaming now: the ones nobody has hung up on.
+    pub fn streaming(&self) -> usize {
+        self.counts.streaming.load(Ordering::SeqCst)
+    }
+
+    /// As `start`, but the clip plays over and over until the session is
+    /// hung up, the way a camera streams until it is told to stop.
+    pub async fn start_endless() -> anyhow::Result<Self> {
+        Self::spawn(false, ParameterSets::Both, true).await
     }
 
     /// Start on an ephemeral loopback port and serve one session.
@@ -185,6 +232,16 @@ impl FakeCamera {
         require_credentials: bool,
         parameter_sets: ParameterSets,
     ) -> anyhow::Result<Self> {
+        Self::spawn(require_credentials, parameter_sets, false).await
+    }
+
+    async fn spawn(
+        require_credentials: bool,
+        parameter_sets: ParameterSets,
+        endless: bool,
+    ) -> anyhow::Result<Self> {
+        let counts = Arc::new(Counts::default());
+        let served = Arc::clone(&counts);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .context("bind fake camera")?;
@@ -196,14 +253,17 @@ impl FakeCamera {
         // look like a gateway that could not dial at all.
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                let counts = Arc::clone(&served);
                 tokio::spawn(async move {
-                    if let Err(error) = serve(socket, require_credentials, parameter_sets).await {
+                    if let Err(error) =
+                        serve(socket, require_credentials, parameter_sets, endless, counts).await
+                    {
                         eprintln!("fake camera session ended: {error:#}");
                     }
                 });
             }
         });
-        Ok(Self { url, task })
+        Ok(Self { url, task, counts })
     }
 }
 
@@ -211,6 +271,8 @@ async fn serve(
     mut socket: TcpStream,
     require_credentials: bool,
     parameter_sets: ParameterSets,
+    endless: bool,
+    counts: Arc<Counts>,
 ) -> anyhow::Result<()> {
     let raw = include_bytes!("../fixtures/camera.h264");
     let units = parse_annex_b(raw);
@@ -280,7 +342,28 @@ async fn serve(
                     let body =
                         format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 12345678\r\n\r\n");
                     socket.write_all(body.as_bytes()).await?;
-                    stream_units(&mut socket, &units, parameter_sets).await?;
+                    let _streaming = Streaming::start(&counts);
+                    let mut timeline = Timeline::default();
+                    // A camera keeps listening while it streams: a client
+                    // hanging up says TEARDOWN and waits to be answered.
+                    let (mut reader, mut writer) = socket.split();
+                    let streaming = async {
+                        loop {
+                            stream_units(&mut writer, &units, parameter_sets, &mut timeline)
+                                .await?;
+                            if !endless {
+                                return anyhow::Ok(());
+                            }
+                        }
+                    };
+                    let teardown = tokio::select! {
+                        streamed = streaming => { streamed?; return Ok(()); }
+                        asked = teardown_requested(&mut reader) => asked?,
+                    };
+                    if let Some(cseq) = teardown {
+                        let body = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n");
+                        socket.write_all(body.as_bytes()).await?;
+                    }
                     return Ok(());
                 }
                 "TEARDOWN" => {
@@ -294,14 +377,44 @@ async fn serve(
     }
 }
 
+/// Reads requests during PLAY until one is a TEARDOWN, whose CSeq comes back,
+/// or the client closes the connection, which is `None`. Anything else — a
+/// keep-alive — goes unanswered, which no test so far has needed.
+async fn teardown_requested(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> anyhow::Result<Option<String>> {
+    let mut buffer = Vec::new();
+    let mut scratch = [0u8; 1024];
+    loop {
+        let read = reader.read(&mut scratch).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&scratch[..read]);
+        while let Some(end) = find_request_end(&buffer) {
+            let request = String::from_utf8_lossy(&buffer[..end]).to_string();
+            buffer.drain(..end);
+            // Interleaved RTCP from the client may sit in front of it.
+            if let Some(at) = request.find("TEARDOWN ") {
+                return Ok(Some(
+                    header_value(&request[at..], "CSeq").unwrap_or_else(|| "0".into()),
+                ));
+            }
+        }
+    }
+}
+
 async fn stream_units(
-    socket: &mut TcpStream,
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin),
     units: &[AccessUnit],
     parameter_sets: ParameterSets,
+    timeline: &mut Timeline,
 ) -> anyhow::Result<()> {
     let ssrc = 0x1234_5678;
-    let mut sequence: u16 = 0;
-    let mut timestamp: u32 = 0;
+    let Timeline {
+        sequence,
+        timestamp,
+    } = timeline;
     for unit in units {
         // A camera that advertises its parameter sets in the SDP often does not
         // repeat them in the stream. Drop them here to reproduce that.
@@ -313,16 +426,24 @@ async fn stream_units(
         let count = nals.len();
         for (idx, nal) in nals.iter().enumerate() {
             let last = idx + 1 == count;
-            for packet in packetise(nal, last, &mut sequence, timestamp, ssrc) {
+            for packet in packetise(nal, last, sequence, *timestamp, ssrc) {
                 socket.write_all(&interleave(0, &packet)).await?;
             }
         }
-        timestamp = timestamp.wrapping_add(TICKS_PER_FRAME);
+        *timestamp = timestamp.wrapping_add(TICKS_PER_FRAME);
         // Real time between frames, so anything reading this sees a live stream
         // rather than one burst.
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     Ok(())
+}
+
+/// Where the RTP numbering is, so a clip played again carries on from where
+/// the last pass left off instead of jumping back to zero.
+#[derive(Default)]
+struct Timeline {
+    sequence: u16,
+    timestamp: u32,
 }
 
 fn find_request_end(buffer: &[u8]) -> Option<usize> {

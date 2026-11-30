@@ -26,7 +26,7 @@ use rtc::{
         },
     },
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 use vms_domain::{LiveSessionAnswer, RtcIceServerConfig};
 use webrtc::media_stream::Track;
@@ -85,33 +85,33 @@ impl PeerConnectionEventHandler for Handler {
 /// Where a live session's frames come from: a camera this gateway dials when
 /// the browser connects, or a stream already being pushed to it.
 pub enum LiveMedia {
-    Rtsp {
+    Pushed(Box<dyn crate::frames::FrameSource>),
+    /// A camera dialled once for everybody watching it (`feeds.rs`).
+    Shared {
+        feeds: crate::feeds::LiveFeeds,
         url: String,
         username: Option<String>,
         password: Option<String>,
     },
-    Pushed(Box<dyn crate::frames::FrameSource>),
 }
 
 impl LiveMedia {
     async fn open(self) -> anyhow::Result<Box<dyn crate::frames::FrameSource>> {
         match self {
+            LiveMedia::Pushed(source) => Ok(source),
             // Dialled late on purpose: a camera should not be streaming while
-            // the browser is still gathering candidates.
-            LiveMedia::Rtsp {
+            // the browser is still gathering candidates. A camera somebody is
+            // already watching is not dialled at all.
+            LiveMedia::Shared {
+                feeds,
                 url,
                 username,
                 password,
-            } => Ok(Box::new(
-                crate::frames::RtspSource::open(
-                    &url,
-                    username.as_deref(),
-                    password.as_deref(),
-                    crate::frames::Framing::AnnexB,
-                )
-                .await?,
-            )),
-            LiveMedia::Pushed(source) => Ok(source),
+            } => {
+                feeds
+                    .subscribe(&url, username.as_deref(), password.as_deref())
+                    .await
+            }
         }
     }
 }
@@ -349,6 +349,8 @@ pub(crate) struct LiveTuning {
     pub(crate) udp_addrs: Vec<String>,
     /// How long gathering may take before the session is answered anyway.
     pub(crate) gathering_budget: Duration,
+    /// The sessions this gateway may carry at once, shared by every session.
+    pub(crate) slots: LiveSlots,
 }
 
 impl Default for LiveTuning {
@@ -357,7 +359,83 @@ impl Default for LiveTuning {
             ice_transport_policy: None,
             udp_addrs: media_udp_addrs(),
             gathering_budget: GATHERING_BUDGET,
+            slots: LiveSlots::default(),
         }
+    }
+}
+
+/// How many live sessions a gateway carries when `LIVE_MAX_SESSIONS` says
+/// nothing.
+pub const DEFAULT_MAX_SESSIONS: usize = 4;
+
+fn max_sessions_from(value: Option<&str>) -> usize {
+    let Some(value) = value else {
+        return DEFAULT_MAX_SESSIONS;
+    };
+    value.trim().parse().unwrap_or_else(|_| {
+        warn!(
+            value,
+            default = DEFAULT_MAX_SESSIONS,
+            "LIVE_MAX_SESSIONS is not a number; using the default"
+        );
+        DEFAULT_MAX_SESSIONS
+    })
+}
+
+/// The live sessions a gateway may carry at once.
+///
+/// Viewers of one camera share a dial (`feeds.rs`), but every session is
+/// video leaving the site, and sessions on different cameras are different
+/// dials on a recorder that has been measured taking every camera offline for
+/// ten minutes under three extra streams (docs/LIVE.md). So the number of
+/// viewers cannot be the thing that decides either. A slot is taken before anything else
+/// is done for a session and is held until the session has ended.
+#[derive(Clone)]
+pub struct LiveSlots {
+    max: usize,
+    permits: Arc<Semaphore>,
+}
+
+impl Default for LiveSlots {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_SESSIONS)
+    }
+}
+
+impl LiveSlots {
+    pub fn new(max: usize) -> Self {
+        // A cap past tokio's ceiling is no cap at all; better that than a panic.
+        let max = max.min(Semaphore::MAX_PERMITS);
+        Self {
+            max,
+            permits: Arc::new(Semaphore::new(max)),
+        }
+    }
+
+    /// `LIVE_MAX_SESSIONS`, or the default.
+    pub fn from_env() -> Self {
+        Self::new(max_sessions_from(
+            std::env::var("LIVE_MAX_SESSIONS").ok().as_deref(),
+        ))
+    }
+
+    /// How many sessions hold a slot right now.
+    pub(crate) fn in_use(&self) -> usize {
+        self.max - self.permits.available_permits()
+    }
+
+    fn take(&self) -> anyhow::Result<OwnedSemaphorePermit> {
+        if self.max == 0 {
+            anyhow::bail!("live view is turned off on this gateway (LIVE_MAX_SESSIONS=0)");
+        }
+        Arc::clone(&self.permits).try_acquire_owned().map_err(|_| {
+            anyhow!(
+                "this gateway is already carrying {} live session{}, which is as many as it \
+                 was told to (LIVE_MAX_SESSIONS). Try again when one has closed",
+                self.max,
+                if self.max == 1 { "" } else { "s" }
+            )
+        })
     }
 }
 
@@ -367,6 +445,7 @@ pub async fn start_h264(
     offer_type: String,
     ice_servers: Vec<RtcIceServerConfig>,
     session_seconds: u32,
+    slots: LiveSlots,
 ) -> anyhow::Result<LiveSessionAnswer> {
     start_h264_with(
         media,
@@ -374,7 +453,10 @@ pub async fn start_h264(
         offer_type,
         ice_servers,
         session_seconds,
-        LiveTuning::default(),
+        LiveTuning {
+            slots,
+            ..LiveTuning::default()
+        },
     )
     .await
     .map(|(answer, _)| answer)
@@ -390,6 +472,9 @@ pub(crate) async fn start_h264_with(
     session_seconds: u32,
     tuning: LiveTuning,
 ) -> anyhow::Result<(LiveSessionAnswer, Vec<Arc<crate::turn_bridge::BridgeStats>>)> {
+    // Taken first, so a session past the cap costs nothing, and dropped with
+    // any refusal below.
+    let slot = tuning.slots.take()?;
     if !offer_type.eq_ignore_ascii_case("offer") {
         anyhow::bail!("unsupported SDP type {offer_type}; expected offer");
     }
@@ -537,6 +622,7 @@ pub(crate) async fn start_h264_with(
     info!(
         candidates = %describe_candidates(&sdp),
         gathering = ?gathered,
+        live_sessions = %format!("{}/{}", tuning.slots.in_use(), tuning.slots.max),
         "the gateway's answer"
     );
     if gathered == Gathered::OutOfTime {
@@ -576,7 +662,13 @@ pub(crate) async fn start_h264_with(
                 relay_transport = %relay_transport,
                 "WebRTC peer connected; starting RTSP forwarding"
             );
-            let mut source = media.open().await?;
+            // A dial can take the RTSP timeout three times over; a browser
+            // that has gone by then is not worth waiting out, and its slot is
+            // somebody else's.
+            let mut source = tokio::select! {
+                opened = media.open() => opened?,
+                () = done.notified() => anyhow::bail!("the browser left while the camera was being dialled"),
+            };
             pump_from(
                 source.as_mut(),
                 track,
@@ -601,6 +693,7 @@ pub(crate) async fn start_h264_with(
         }
         // The bridges outlive the peer connection by exactly this long.
         drop(bridges);
+        drop(slot);
     });
 
     Ok((
@@ -784,7 +877,8 @@ mod tests {
         let browser = FakeBrowser::offer().await.unwrap();
 
         let answer = super::start_h264(
-            LiveMedia::Rtsp {
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -793,6 +887,7 @@ mod tests {
             "offer".into(),
             Vec::new(),
             10,
+            super::LiveSlots::default(),
         )
         .await
         .expect("gateway answers the offer");
@@ -841,7 +936,8 @@ mod tests {
             let camera = FakeCamera::start_with(false, mode).await.unwrap();
             let browser = FakeBrowser::offer().await.unwrap();
             let answer = super::start_h264(
-                LiveMedia::Rtsp {
+                LiveMedia::Shared {
+                    feeds: crate::feeds::LiveFeeds::default(),
                     url: camera.url.clone(),
                     username: None,
                     password: None,
@@ -850,6 +946,7 @@ mod tests {
                 "offer".into(),
                 Vec::new(),
                 10,
+                super::LiveSlots::default(),
             )
             .await
             .unwrap_or_else(|e| panic!("{mode:?}: gateway did not answer: {e:#}"));
@@ -945,7 +1042,8 @@ mod tests {
     async fn answer_for(offer: String) -> anyhow::Result<super::LiveSessionAnswer> {
         let camera = FakeCamera::start(false).await.unwrap();
         super::start_h264(
-            LiveMedia::Rtsp {
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -954,6 +1052,7 @@ mod tests {
             "offer".into(),
             Vec::new(),
             10,
+            super::LiveSlots::default(),
         )
         .await
     }
@@ -1033,13 +1132,169 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_is_refused_as_an_offer() {
-        // The command carries the SDP type from the browser. Treating an answer
-        // as an offer would produce an unusable session rather than an error.
+    async fn a_gateway_carries_no_more_live_sessions_than_it_was_told_to() {
+        // Every session is video leaving the site, and across cameras a dial on
+        // a recorder measured with no headroom to spare, so the gateway refuses a
+        // session past its cap — by name, so the viewer knows it is not the
+        // camera — and takes one again once a session ends.
+        let camera = FakeCamera::start(false).await.unwrap();
+        let slots = super::LiveSlots::new(1);
+        let start = |offer: String, seconds: u32| {
+            super::start_h264(
+                LiveMedia::Shared {
+                    feeds: crate::feeds::LiveFeeds::default(),
+                    url: camera.url.clone(),
+                    username: None,
+                    password: None,
+                },
+                offer,
+                "offer".into(),
+                Vec::new(),
+                seconds,
+                slots.clone(),
+            )
+        };
+
+        // A session holds its slot from the answer on, before the browser has
+        // even connected: the gateway is already committed to dialling.
+        let first = FakeBrowser::offer().await.unwrap();
+        let answer = start(first.offer_sdp().to_owned(), 2)
+            .await
+            .expect("the first session fits");
+        assert_eq!(slots.in_use(), 1, "a session holds its slot while it runs");
+
+        let second = FakeBrowser::offer().await.unwrap();
+        let refusal = start(second.offer_sdp().to_owned(), 2)
+            .await
+            .expect_err("a second session is past a cap of one");
+        let said = format!("{refusal:#}");
+        assert!(
+            said.contains("1 live session") && said.contains("LIVE_MAX_SESSIONS"),
+            "the refusal must say what the cap is and where it is set: {said}"
+        );
+
+        first.accept_answer(&answer.sdp).await.unwrap();
+        first
+            .wait_for_media(Duration::from_secs(15))
+            .await
+            .expect("the session that fitted carries video");
+
+        // The first session ends, at the end of the camera's clip or of its two
+        // seconds, and gives its slot back.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while slots.in_use() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "an ended session never gave its slot back"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let third = FakeBrowser::offer().await.unwrap();
+        start(third.offer_sdp().to_owned(), 2)
+            .await
+            .expect("a slot an ended session gave back is taken again");
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_leaves_while_the_camera_is_dialled_gives_its_slot_back() {
+        // A camera that takes the connection and never says a word: the dial
+        // runs until the RTSP timeout, seconds a viewer who has already gone
+        // must not keep a slot for.
+        let camera = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("rtsp://{}/stream", camera.local_addr().unwrap());
+        let (dialled, being_dialled) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = camera.accept().await.unwrap();
+            let _ = dialled.send(());
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(socket);
+        });
+
+        let slots = super::LiveSlots::new(1);
+        let browser = FakeBrowser::offer().await.unwrap();
+        let answer = super::start_h264(
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
+                url,
+                username: None,
+                password: None,
+            },
+            browser.offer_sdp().to_owned(),
+            "offer".into(),
+            Vec::new(),
+            60,
+            slots.clone(),
+        )
+        .await
+        .expect("the gateway answers before it dials");
+        browser.accept_answer(&answer.sdp).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), being_dialled)
+            .await
+            .expect("the gateway dials the camera once the browser connects")
+            .unwrap();
+
+        // Both ends of this are timers: the gateway notices a browser has gone
+        // about five seconds after it stops answering (measured 4.9s), and the
+        // silent camera ends the dial at the eight-second RTSP timeout (measured
+        // 8.0s). Between them is the difference this pins.
+        browser.close().await.unwrap();
+        let left = tokio::time::Instant::now();
+        while slots.in_use() > 0 {
+            assert!(
+                left.elapsed() < Duration::from_millis(6500),
+                "the slot was still held {:?} after the browser left, waiting on a dial \
+                 nobody will watch",
+                left.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn two_browsers_watching_one_camera_are_one_dial() {
+        // The whole path, twice over one camera: each browser decodes, and the
+        // camera was asked for one stream.
+        let camera = FakeCamera::start_endless().await.unwrap();
+        let feeds = crate::feeds::LiveFeeds::default();
+        let mut browsers = Vec::new();
+        for _ in 0..2 {
+            let browser = FakeBrowser::offer().await.unwrap();
+            let answer = super::start_h264(
+                LiveMedia::Shared {
+                    feeds: feeds.clone(),
+                    url: camera.url.clone(),
+                    username: None,
+                    password: None,
+                },
+                browser.offer_sdp().to_owned(),
+                "offer".into(),
+                Vec::new(),
+                10,
+                super::LiveSlots::default(),
+            )
+            .await
+            .expect("the gateway answers");
+            browser.accept_answer(&answer.sdp).await.unwrap();
+            browsers.push(browser);
+        }
+        for browser in &browsers {
+            let received = browser
+                .wait_for_media(Duration::from_secs(15))
+                .await
+                .expect("every browser on a shared feed gets video");
+            assert!(received.payload_bytes > 1000);
+        }
+        assert_eq!(camera.plays(), 1, "two browsers should share one dial");
+    }
+
+    #[tokio::test]
+    async fn a_session_refused_before_it_starts_gives_its_slot_back() {
         let camera = FakeCamera::start(false).await.unwrap();
         let browser = FakeBrowser::offer().await.unwrap();
-        let error = super::start_h264(
-            LiveMedia::Rtsp {
+        let slots = super::LiveSlots::new(1);
+        super::start_h264(
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1048,6 +1303,63 @@ mod tests {
             "answer".into(),
             Vec::new(),
             10,
+            slots.clone(),
+        )
+        .await
+        .expect_err("an answer is not an offer");
+        assert_eq!(slots.in_use(), 0, "a refused session holds nothing");
+    }
+
+    #[test]
+    fn a_gateway_with_live_turned_off_says_so() {
+        let said = format!("{:#}", super::LiveSlots::new(0).take().unwrap_err());
+        assert!(
+            said.contains("turned off") && said.contains("LIVE_MAX_SESSIONS=0"),
+            "a gateway told to carry no sessions is not full, it is off: {said}"
+        );
+    }
+
+    #[test]
+    fn an_absurd_session_cap_does_not_take_the_gateway_down() {
+        // Past tokio's ceiling a semaphore panics on construction, which here
+        // would be a gateway that dies at start over a typo.
+        let huge = super::max_sessions_from(Some("9999999999999999999"));
+        assert!(huge > 0);
+        let _ = super::LiveSlots::new(huge);
+    }
+
+    #[test]
+    fn the_session_cap_is_read_from_the_environment() {
+        assert_eq!(super::max_sessions_from(None), super::DEFAULT_MAX_SESSIONS);
+        assert_eq!(super::max_sessions_from(Some("2")), 2);
+        assert_eq!(super::max_sessions_from(Some(" 12 ")), 12);
+        // Zero turns live view off on this gateway, which is a choice an
+        // operator can make; nonsense is not, and leaves the default.
+        assert_eq!(super::max_sessions_from(Some("0")), 0);
+        assert_eq!(
+            super::max_sessions_from(Some("lots")),
+            super::DEFAULT_MAX_SESSIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_refused_as_an_offer() {
+        // The command carries the SDP type from the browser. Treating an answer
+        // as an offer would produce an unusable session rather than an error.
+        let camera = FakeCamera::start(false).await.unwrap();
+        let browser = FakeBrowser::offer().await.unwrap();
+        let error = super::start_h264(
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
+                url: camera.url.clone(),
+                username: None,
+                password: None,
+            },
+            browser.offer_sdp().to_owned(),
+            "answer".into(),
+            Vec::new(),
+            10,
+            super::LiveSlots::default(),
         )
         .await
         .expect_err("an answer is not an offer");
@@ -1063,7 +1375,8 @@ mod tests {
         let camera = FakeCamera::start(true).await.unwrap();
         let browser = FakeBrowser::offer().await.unwrap();
         let answer = super::start_h264(
-            LiveMedia::Rtsp {
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1072,6 +1385,7 @@ mod tests {
             "offer".into(),
             Vec::new(),
             3,
+            super::LiveSlots::default(),
         )
         .await
         .expect("the answer does not depend on the camera");
@@ -1254,7 +1568,8 @@ mod tests {
 
         let started = std::time::Instant::now();
         let (answer, _) = super::start_h264_with(
-            LiveMedia::Rtsp {
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1304,7 +1619,8 @@ mod tests {
         let ice_servers = stun_servers(vec![a_silent_stun_server().await]);
 
         let (answer, _) = super::start_h264_with(
-            LiveMedia::Rtsp {
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1365,7 +1681,8 @@ mod tests {
         }];
 
         let (answer, bridges) = super::start_h264_with(
-            LiveMedia::Rtsp {
+            LiveMedia::Shared {
+                feeds: crate::feeds::LiveFeeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,

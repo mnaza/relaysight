@@ -130,6 +130,38 @@ a connectivity check the browser has to try, and a line in an SDP naming the
 site's internal network. Pinned to one interface, the same session offered two
 candidates and carried the same video.
 
+**A camera is dialled once, however many people are watching it** (since
+2026-11-26). Every live session used to be the gateway dialling the camera
+again, so five viewers of one camera were five streams on its recorder; now
+the first viewer dials, everybody after joins the same stream, and the gateway
+hangs up when the last of them leaves — within a second, or at the next frame.
+A viewer who arrives while the camera is being dialled waits for that dial
+rather than starting a second one. A viewer joining a stream already running
+starts at its next key frame, so the picture can take up to one key-frame
+interval longer to appear than it did for the first viewer. If the camera
+drops the stream, everybody on it is ended together, and the next viewer
+dials afresh. The gateway's log says which happened: `dialled the camera for
+live view`, `joining a live feed already dialled`, `hung up the live feed`.
+This is tested against the fake camera in `fake_camera.rs`, which speaks real
+RTSP over TCP; it has not met the NVR. Pushed streams were always shared this
+way.
+
+**`LIVE_MAX_SESSIONS` caps the sessions a gateway carries at once**, four
+unless set. Since 2026-11-17 any viewer may open one, so without a cap the
+number of people watching decides how much video leaves a site — and, across
+different cameras, how hard its recorder is pushed, which on the recorder this
+was built against was measured with nothing to spare (the wall, below).
+The cap is the gateway's, because the gateway is what dials: a session past it
+is refused before anything is set up, and the browser is told that the gateway
+is full and where the number is set, rather than shown a camera that looks
+broken. A slot is taken before the session is set up and held until it ends:
+when the browser closes or its connection drops (the gateway notices in about
+five seconds, and that includes a browser that leaves while the camera is still
+being dialled), at the end of the session's time, or twenty seconds after an
+answer the browser never connected with. `0` turns live view
+off on that gateway; a value that is not a number leaves four, with a warning
+in the log.
+
 ## The wall
 
 *Wall* in the sidebar is the other way to watch: a tile for every camera in the
@@ -148,7 +180,9 @@ went from 0.16s to 6.2s under that load (`docs/HARDWARE-NOTES.md`). "Show me all
 sixteen at once" is that experiment. So the wall watches four at a time by
 default, with a gap of just over a second between dials; the rest wait for a
 slot and say on the tile that they are waiting. The cap is on the bar, and
-*All* is there for a device that can take it.
+*All* is there for a device that can take it — together with
+`LIVE_MAX_SESSIONS` on its gateway, which is four as well and which the wall's
+own cap cannot raise: past it, the extra tiles say the gateway is full.
 
 A tile asks for the longest session the API grants — an hour, against the
 modal's five minutes — because a wall is left up. When a session ends the tile
@@ -187,8 +221,11 @@ can still be recording every camera on it.
   network written down in it.
 - Who may watch is settled: any login that can see the camera, a customer's
   own included (`docs/USERS.md`).
-- Add session limits and media observability before large fan-out. Each
-  session dials the camera itself, and nothing caps how many a gateway carries.
+- A gateway dials a camera once however many are watching it, and carries at
+  most `LIVE_MAX_SESSIONS` live sessions at once (above). Media observability
+  is still to do before large fan-out. Recording and the probe still dial on
+  their own, so a camera that is recorded and watched is two streams; live
+  could read the ring recorder's stream instead, and does not yet.
 - H.265 requires transcoding or a browser-specific compatibility path and is deliberately out of the zero-transcode MVP.
 
 ## Is it working?

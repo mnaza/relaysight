@@ -40,10 +40,10 @@ a scoped login can open its own customer's cameras and gets 404 for anybody
 else's. The answer to a live request is scoped the same way, because it
 carries the site's candidate addresses.
 
-Every session is the gateway dialling the camera again. Nothing yet caps how
-many a gateway will carry at once, so a recorder with no headroom is as
-exposed to a room full of viewers as it is to a technician opening the wall
-with the cap taken off (`docs/LIVE.md`).
+Viewers of one camera share one dial to it, and a gateway carries at most
+four sessions at once, or `LIVE_MAX_SESSIONS`, and tells the next viewer it is
+full (`docs/LIVE.md`). The cap is per gateway, not per login: one viewer with
+four tabs open takes the slots a second viewer would have had.
 
 ## Upgrading from the single password
 
