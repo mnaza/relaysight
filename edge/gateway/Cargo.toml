@@ -23,10 +23,10 @@ rand = "0.8"
 reqwest.workspace = true
 # Release signatures (Ed25519) and hashes. Already in the tree through rustls.
 ring = "0.17"
-# scottlamb/retina#137, not yet released: some Dahua firmware writes the same
-# SSRC as hex in Transport and decimal in RTP-Info, and stock retina refuses
-# the stream. Back to crates.io once a release carries the fix.
-retina = { git = "https://github.com/mnaza/retina", rev = "83b25a88a62f83cd6605ab36486434ff9e34733a" }
+# 0.4.21 or later: some Dahua firmware writes the same SSRC as hex in Transport
+# and decimal in RTP-Info, and older retina refuses the stream at PLAY
+# (scottlamb/retina#137; rtsp.rs pins it with a test).
+retina = "0.4.22"
 sha1 = "0.10"
 serde.workspace = true
 serde_json.workspace = true

@@ -465,6 +465,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_camera_that_writes_the_ssrc_in_two_radixes_still_works() {
+        // The Dahua NVR this gateway was first pointed at: hex in SETUP's
+        // Transport, the same SSRC in decimal in PLAY's RTP-Info. Stock retina
+        // before 0.4.21 refused the session at PLAY (`docs/HARDWARE-NOTES.md`).
+        let camera = crate::fake_camera::FakeCamera::start_dahua().await.unwrap();
+        let metrics = super::probe(&camera.url, None, None, Duration::from_millis(600))
+            .await
+            .expect("an SSRC in two radixes must not end the session");
+        assert!(
+            metrics.frames > 0,
+            "no frames decoded from the Dahua dialect"
+        );
+    }
+
     /// Run the real probe against a real camera.
     ///
     /// Everything above this point runs against `FakeCamera`, which answers the

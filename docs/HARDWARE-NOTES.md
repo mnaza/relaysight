@@ -57,9 +57,12 @@ Dahua read that gap the other way, and it is not clearly wrong to.
 that set up cleanly dies at PLAY. Note that `rtptime`, two match arms above the
 one that fails, warns and continues for exactly the same class of problem.
 
-**Status: patched locally, not upstream yet.** Hex first, then decimal, and warn
-instead of failing when neither parses. Until that lands, a build that has to
-talk to Dahua needs the patch.
+**Status: upstream since retina 0.4.21** (scottlamb/retina#137, released
+2026-10-04): the SSRC in `RTP-Info` is ignored and learned from `Transport` or
+the first packet instead. The gateway used a fork with the fix until
+2026-12-04 and has built against crates.io since. The fake camera now speaks
+this dialect (`FakeCamera::start_dahua`), and a test in `rtsp.rs` fails on
+retina 0.4.20 with the same `Unparseable ssrc 2840945542` this device produced.
 
 ### What we could not test here
 

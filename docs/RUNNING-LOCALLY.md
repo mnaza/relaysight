@@ -61,9 +61,9 @@ what was used to verify this document.
 
 Some Dahua firmware writes the SSRC as decimal in `RTP-Info` where retina
 expects hex, and stock retina ends the session at PLAY with `Unparseable ssrc`.
-The gateway builds against a fork that accepts it — `edge/gateway/Cargo.toml`
-pins it by commit until scottlamb/retina#137 lands — so the image and a
-`cargo run` both handle that camera, with nothing to patch locally.
+Retina 0.4.21 and later accept it (scottlamb/retina#137), and the gateway
+asks for 0.4.22 from crates.io, so the image and a `cargo run` both handle that
+camera with nothing to patch locally.
 
 ## Logging in
 

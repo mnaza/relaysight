@@ -47,6 +47,10 @@ pub enum ParameterSets {
     InBandOnly,
 }
 
+/// The SSRC every packet carries. Ten decimal digits, like the one the Dahua NVR
+/// sent, so the decimal form cannot be mistaken for hex.
+const SSRC: u32 = 0xA955_6386;
+
 /// One access unit: the VCL NAL plus any parameter sets that preceded it.
 struct AccessUnit {
     nals: Vec<Vec<u8>>,
@@ -215,7 +219,7 @@ impl FakeCamera {
     /// As `start`, but the clip plays over and over until the session is
     /// hung up, the way a camera streams until it is told to stop.
     pub async fn start_endless() -> anyhow::Result<Self> {
-        Self::spawn(false, ParameterSets::Both, true).await
+        Self::spawn(false, ParameterSets::Both, true, false).await
     }
 
     /// Start on an ephemeral loopback port and serve one session.
@@ -227,18 +231,26 @@ impl FakeCamera {
         Self::start_with(require_credentials, ParameterSets::Both).await
     }
 
+    /// As `start`, but answering the way the Dahua NVR does: the SSRC in hex
+    /// in SETUP's `Transport`, and the same SSRC in decimal in PLAY's
+    /// `RTP-Info` (`docs/HARDWARE-NOTES.md`).
+    pub async fn start_dahua() -> anyhow::Result<Self> {
+        Self::spawn(false, ParameterSets::Both, false, true).await
+    }
+
     /// As `start`, but choosing where the parameter sets come from.
     pub async fn start_with(
         require_credentials: bool,
         parameter_sets: ParameterSets,
     ) -> anyhow::Result<Self> {
-        Self::spawn(require_credentials, parameter_sets, false).await
+        Self::spawn(require_credentials, parameter_sets, false, false).await
     }
 
     async fn spawn(
         require_credentials: bool,
         parameter_sets: ParameterSets,
         endless: bool,
+        ssrc_in_two_radixes: bool,
     ) -> anyhow::Result<Self> {
         let counts = Arc::new(Counts::default());
         let served = Arc::clone(&counts);
@@ -255,9 +267,15 @@ impl FakeCamera {
             while let Ok((socket, _)) = listener.accept().await {
                 let counts = Arc::clone(&served);
                 tokio::spawn(async move {
-                    if let Err(error) =
-                        serve(socket, require_credentials, parameter_sets, endless, counts).await
-                    {
+                    let served = serve(
+                        socket,
+                        require_credentials,
+                        parameter_sets,
+                        endless,
+                        ssrc_in_two_radixes,
+                        counts,
+                    );
+                    if let Err(error) = served.await {
                         eprintln!("fake camera session ended: {error:#}");
                     }
                 });
@@ -272,6 +290,7 @@ async fn serve(
     require_credentials: bool,
     parameter_sets: ParameterSets,
     endless: bool,
+    ssrc_in_two_radixes: bool,
     counts: Arc<Counts>,
 ) -> anyhow::Result<()> {
     let raw = include_bytes!("../fixtures/camera.h264");
@@ -333,14 +352,25 @@ async fn serve(
                     socket.write_all(body.as_bytes()).await?;
                 }
                 "SETUP" => {
+                    let ssrc = if ssrc_in_two_radixes {
+                        format!(";ssrc={SSRC:08X}")
+                    } else {
+                        String::new()
+                    };
                     let body = format!(
-                        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 12345678\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+                        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 12345678\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1{ssrc}\r\n\r\n"
                     );
                     socket.write_all(body.as_bytes()).await?;
                 }
                 "PLAY" => {
-                    let body =
-                        format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 12345678\r\n\r\n");
+                    let rtp_info = if ssrc_in_two_radixes {
+                        format!("RTP-Info: url=streamid=0;seq=0;rtptime=0;ssrc={SSRC}\r\n")
+                    } else {
+                        String::new()
+                    };
+                    let body = format!(
+                        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 12345678\r\n{rtp_info}\r\n"
+                    );
                     socket.write_all(body.as_bytes()).await?;
                     let _streaming = Streaming::start(&counts);
                     let mut timeline = Timeline::default();
@@ -410,7 +440,7 @@ async fn stream_units(
     parameter_sets: ParameterSets,
     timeline: &mut Timeline,
 ) -> anyhow::Result<()> {
-    let ssrc = 0x1234_5678;
+    let ssrc = SSRC;
     let Timeline {
         sequence,
         timestamp,
