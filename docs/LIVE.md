@@ -156,7 +156,11 @@ a camera added by RTSP address, or with no substream, is one. The dial asks for
 what the recorder stores, and each live viewer is handed Annex B with the
 parameter sets in front of every key frame, the conversion a pushed stream has
 always had. A recorder or clip that joins a stream already running starts at
-its next key frame, as a viewer does. The probe still dials on its own,
+its next key frame, as a viewer does. Seen on a real Dahua NVR on
+2026-12-05, both ways round: a browser watching live while a recording joined
+(`joining a feed already dialled … subscribers=2`), and a browser joining a
+camera already recording continuously, with one `dialled the camera` for the
+pair and one `hung up the feed` when both had gone. The probe still dials on its own,
 because it counts lost RTP packets and a shared stream of frames cannot tell
 it.
 

@@ -37,6 +37,17 @@ pub(crate) struct AvccConfig {
     pub length_size_minus_one: u8,
     pub sps: Vec<Vec<u8>>,
     pub pps: Vec<Vec<u8>>,
+    /// `chroma_format_idc` and the two bit depths less eight, from the SPS.
+    /// The avcC box must carry them for every profile but Baseline, Main and
+    /// Extended, and an RTSP client's record usually leaves them out.
+    pub chroma: Chroma,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Chroma {
+    pub format: u8,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
 }
 
 /// One media segment, and where it sits in the stream it came from.
@@ -295,9 +306,11 @@ pub(crate) fn create_avc1_sample_entry(
             length_size_minus_one: Uint::new(avcc.length_size_minus_one),
             sps_list: avcc.sps.clone(),
             pps_list: avcc.pps.clone(),
-            chroma_format: None,
-            bit_depth_luma_minus8: None,
-            bit_depth_chroma_minus8: None,
+            // Written only where the box has room for them; the writer
+            // ignores them for Baseline, Main and Extended.
+            chroma_format: Some(Uint::new(avcc.chroma.format)),
+            bit_depth_luma_minus8: Some(Uint::new(avcc.chroma.bit_depth_luma_minus8)),
+            bit_depth_chroma_minus8: Some(Uint::new(avcc.chroma.bit_depth_chroma_minus8)),
             sps_ext_list: vec![],
         },
         unknown_boxes: vec![],
@@ -332,6 +345,7 @@ pub(crate) fn parse_avcc(data: &[u8]) -> anyhow::Result<AvccConfig> {
     if sps.is_empty() || pps.is_empty() {
         return Err(anyhow!("AVCC has no SPS/PPS"));
     }
+    let chroma = sps_chroma(&sps[0])?;
     Ok(AvccConfig {
         profile,
         compatibility,
@@ -339,7 +353,101 @@ pub(crate) fn parse_avcc(data: &[u8]) -> anyhow::Result<AvccConfig> {
         length_size_minus_one,
         sps,
         pps,
+        chroma,
     })
+}
+
+/// Reads the chroma format and bit depths out of an SPS NAL unit. Profiles
+/// without them in the SPS are 4:2:0 at 8 bits (H.264 7.4.2.1.1).
+fn sps_chroma(sps: &[u8]) -> anyhow::Result<Chroma> {
+    let default = Chroma {
+        format: 1,
+        bit_depth_luma_minus8: 0,
+        bit_depth_chroma_minus8: 0,
+    };
+    let profile_idc = *sps.get(1).ok_or_else(|| anyhow!("SPS truncated"))?;
+    if !matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        return Ok(default);
+    }
+    let mut bits = RbspBits::new(sps.get(4..).ok_or_else(|| anyhow!("SPS truncated"))?);
+    bits.ue()?; // seq_parameter_set_id
+    let format = bits.ue()?;
+    if format == 3 {
+        bits.bit()?; // separate_colour_plane_flag
+    }
+    let luma = bits.ue()?;
+    let chroma = bits.ue()?;
+    if format > 3 || luma > 7 || chroma > 7 {
+        return Err(anyhow!(
+            "SPS carries an impossible chroma format or bit depth"
+        ));
+    }
+    Ok(Chroma {
+        format: format as u8,
+        bit_depth_luma_minus8: luma as u8,
+        bit_depth_chroma_minus8: chroma as u8,
+    })
+}
+
+/// A bit reader over an RBSP, skipping emulation prevention bytes.
+struct RbspBits<'a> {
+    data: &'a [u8],
+    byte: usize,
+    bit: u8,
+    zeros: usize,
+}
+
+impl<'a> RbspBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            byte: 0,
+            bit: 0,
+            zeros: 0,
+        }
+    }
+
+    fn bit(&mut self) -> anyhow::Result<u32> {
+        if self.bit == 0 {
+            // 0x00 0x00 0x03: the 0x03 is not part of the payload.
+            if self.zeros >= 2 && self.data.get(self.byte) == Some(&3) {
+                self.byte += 1;
+                self.zeros = 0;
+            }
+            let byte = *self
+                .data
+                .get(self.byte)
+                .ok_or_else(|| anyhow!("SPS truncated"))?;
+            self.zeros = if byte == 0 { self.zeros + 1 } else { 0 };
+        }
+        let byte = self.data[self.byte];
+        let value = (byte >> (7 - self.bit)) & 1;
+        self.bit += 1;
+        if self.bit == 8 {
+            self.bit = 0;
+            self.byte += 1;
+        }
+        Ok(value as u32)
+    }
+
+    /// Unsigned Exp-Golomb.
+    fn ue(&mut self) -> anyhow::Result<u32> {
+        let mut leading = 0;
+        while self.bit()? == 0 {
+            leading += 1;
+            if leading > 31 {
+                return Err(anyhow!("SPS has an Exp-Golomb code too long to be real"));
+            }
+        }
+        let mut value = 0_u32;
+        for _ in 0..leading {
+            value = (value << 1) | self.bit()?;
+        }
+        Ok((1_u32 << leading) - 1 + value)
+    }
 }
 
 fn read_avcc_nal(data: &[u8], cursor: &mut usize) -> anyhow::Result<Vec<u8>> {
@@ -502,6 +610,85 @@ mod tests {
         assert_eq!(closed, 1, "closed once, at frame 3");
         let tail = segmenter.flush().unwrap().expect("frames 3 and 4 remain");
         assert_eq!(tail.start_timestamp, 9_000);
+    }
+
+    /// An avcC record the way an RTSP client builds it from a camera's SPS and
+    /// PPS: the version, profile, level, lengths and the two lists, and none
+    /// of the trailing fields High profile adds.
+    fn avcc_from(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+        let mut record = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+        record.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        record.extend_from_slice(sps);
+        record.push(1);
+        record.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        record.extend_from_slice(pps);
+        record
+    }
+
+    /// Records one keyframe group and returns the init segment.
+    fn init_for(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+        let parameters = VideoParameters {
+            rfc6381_codec: format!("avc1.{:02x}{:02x}{:02x}", sps[1], sps[2], sps[3]),
+            pixel_dimensions: (320, 240),
+            extra_data: avcc_from(sps, pps),
+            frame_rate: Some((1, 25)),
+        };
+        let mut segmenter = Segmenter::new(Duration::from_millis(100)).unwrap();
+        for index in 0..4 {
+            segmenter
+                .push(&frame(index, index % 3 == 0), Some(&parameters))
+                .expect("a High-profile stream segments");
+        }
+        segmenter.flush().unwrap().expect("a segment");
+        segmenter.init().expect("an init segment")
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_high_profile_camera_records() {
+        // Every recording of a real Dahua NVR failed with "Missing
+        // 'chroma_format' field in 'avcC' box": its main stream is High
+        // profile, the MP4 writer requires the chroma format and bit depths
+        // for anything but Baseline, Main and Extended, and they were always
+        // left out. They come from the SPS. x264's High, 4:2:0, 8-bit.
+        let sps = hex("6764100dacb8283f60220000030002000003006408");
+        let pps = hex("68ee0f2c8b");
+        let init = init_for(&sps, &pps);
+        // After the PPS: chroma_format 1, luma and chroma depth 8, no SPS
+        // extensions — each in its reserved-bits byte.
+        assert!(
+            contains(
+                &init,
+                &[0x68, 0xee, 0x0f, 0x2c, 0x8b, 0xfd, 0xf8, 0xf8, 0x00]
+            ),
+            "the avcC box carries 4:2:0 at 8 bits"
+        );
+    }
+
+    #[test]
+    fn the_chroma_format_and_depth_are_the_stream_s_own() {
+        // High 4:2:2 at 10 bits, so a writer that assumes 4:2:0 at 8 cannot
+        // pass this.
+        let sps = hex("677a000db6cd94141fb011000003000100000300320f142996");
+        let pps = hex("68ebe3cb22c0");
+        let init = init_for(&sps, &pps);
+        assert!(
+            contains(
+                &init,
+                &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0, 0xfe, 0xfa, 0xfa, 0x00]
+            ),
+            "the avcC box carries 4:2:2 at 10 bits"
+        );
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]

@@ -105,10 +105,19 @@ Segments are renamed into place, so a reader never sees half of one.
 
 ## What has met real hardware
 
-- **The ring and the clipping** have run against the fake camera and a real
-  transport stream in the test suite, and against no site. The recorder
-  underneath them is the one a Dahua NVR proved over twenty hours
-  (`docs/HARDWARE-NOTES.md`), and the segmenting is shared with it.
+- **The ring has recorded a real camera since 2026-12-05**, and not before.
+  This page used to say the recorder was "the one a Dahua NVR proved over
+  twenty hours"; what that NVR had proved was the RTSP dial and the health
+  probe (`docs/HARDWARE-NOTES.md`). The first time anything recorded it,
+  every recording failed with `Missing 'chroma_format' field in 'avcC' box`:
+  its main stream is High profile, an MP4 `avcC` box for anything but
+  Baseline, Main and Extended has to carry the chroma format and bit depths,
+  and they were always left out — every fixture in the test suite was
+  Baseline. They are read out of the SPS now, and the same NVR then recorded
+  continuously into the ring: High, 1280x720, segments that ffmpeg decodes
+  frame for frame, while a browser watching the same camera live shared the
+  recorder's dial. Clipping to a storage plugin has still met no real
+  camera, and no site has run any of it.
 - **Schedules** have been run across a daylight-saving change, both against
   the IANA database compiled into the tests and against the machine's own
   (`make check-dst`). That found a real bug: the window was worked out by

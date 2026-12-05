@@ -135,8 +135,8 @@ mod tests {
     use std::time::Duration;
 
     /// A minimal AVCDecoderConfigurationRecord: baseline, one SPS, one PPS,
-    /// 4-byte lengths. (High profile would need a chroma_format the avcC box
-    /// insists on, which is a camera-side matter, not the source's.)
+    /// 4-byte lengths. (High profile is covered in `segmenter.rs`, which
+    /// reads the chroma format its avcC box needs out of the SPS.)
     const AVCC: [u8; 19] = [
         1, 0x42, 0xe0, 0x1e, 0xff, 0xe1, 0, 4, 0x67, 0x42, 0xe0, 0x1e, 1, 0, 4, 0x68, 0xee, 0x3c,
         0x80,
