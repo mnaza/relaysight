@@ -116,7 +116,7 @@ flap, so the camera that flaps again after settling gets a second
 "is flapping" only on three new changes.
 
 ```bash
-FLAP_TRANSITIONS=3        # changes inside the window that make a flap; 0 turns this off
+FLAP_TRANSITIONS=3        # changes inside the window that make a flap; 0 turns this off, 1 reads as 2
 FLAP_WINDOW_SECONDS=600   # the window
 FLAP_SETTLE_SECONDS=600   # one state held this long ends the flap
 ```

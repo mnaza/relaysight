@@ -31,7 +31,9 @@ The gateway starts on an H.264 random-access frame, creates one initialization s
 
 `GET /api/v1/recordings/:recording_id/playback` resolves each stored object through the configured storage plugin and returns short-lived signed GET URLs plus the RFC 6381 codec string. The dashboard uses MediaSource Extensions and appends the init segment followed by media segments in sequence.
 
-For browser playback, the storage origin must allow CORS for `GET` / `HEAD`. The included MinIO dev profile configures bucket CORS automatically.
+For browser playback, the storage origin must allow CORS for `GET` / `HEAD`. The included MinIO dev profile needs no rule for it: MinIO answers cross-origin `GET`s without one. The profile uses Chainguard's MinIO images, because MinIO stopped publishing `minio/minio` and `minio/mc` to Docker Hub in October 2025 and both stopped pulling.
+
+**Met by a real camera on 2026-12-05.** A Dahua NVR's High-profile main stream was recorded through this path into MinIO and played back in Firefox by the same MediaSource sequence the dashboard uses: 1280x720, 100 frames in four seconds, none dropped. Once, out of five recordings, the NVR delivered only key frames for six seconds — six IDR frames and one P frame — while the other camera on it had fallen to 5 fps. Nothing on the gateway's path drops P frames, and a subscriber falling behind would have been logged, so it reads as the device shedding load; it was not seen again in three more.
 
 ## API
 

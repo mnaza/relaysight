@@ -47,15 +47,45 @@ struct Slot {
 }
 
 struct Feed {
-    frames: broadcast::Sender<Frame>,
+    frames: broadcast::Sender<Carried>,
+    /// The camera's latest description, for a subscriber's first frame.
     parameters: Arc<Mutex<Option<VideoParameters>>>,
+}
+
+/// A frame and the description that was current when it was sent. A
+/// subscriber still working through frames from before the camera described
+/// itself again converts them with the sets they were encoded against.
+type Carried = (Frame, Option<Arc<Described>>);
+
+/// A camera's description, with what a viewer needs from it worked out once
+/// when it changes rather than on every frame.
+#[derive(Debug)]
+struct Described {
+    parameters: VideoParameters,
+    sets: Vec<Vec<u8>>,
+    length_size: usize,
+}
+
+impl Described {
+    fn new(parameters: VideoParameters) -> Arc<Self> {
+        Arc::new(Self {
+            sets: crate::rtmp::flv::parameter_sets(&parameters.extra_data).unwrap_or_default(),
+            length_size: crate::rtmp::flv::nalu_length_size(&parameters.extra_data),
+            parameters,
+        })
+    }
 }
 
 impl Feed {
     fn viewer(&self, camera: &str, framing: Framing) -> FeedSource {
         FeedSource {
             frames: self.frames.subscribe(),
-            parameters: Arc::clone(&self.parameters),
+            current: self
+                .parameters
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .map(Described::new),
             camera: camera.to_owned(),
             framing,
         }
@@ -157,7 +187,7 @@ struct Place {
 impl Place {
     /// Under the slot's lock: end the feed if it is still this one, and take
     /// the slot out of the map.
-    async fn clear(&self, frames: Option<&broadcast::Sender<Frame>>) {
+    async fn clear(&self, frames: Option<&broadcast::Sender<Carried>>) {
         let mut feed = self.slot.feed.lock().await;
         if let (Some(running), Some(frames)) = (feed.as_ref(), frames)
             && running.frames.same_channel(frames)
@@ -174,7 +204,7 @@ impl Place {
 /// camera stops or nobody is.
 async fn carry(
     mut source: impl FrameSource,
-    frames: broadcast::Sender<Frame>,
+    frames: broadcast::Sender<Carried>,
     parameters: Arc<Mutex<Option<VideoParameters>>>,
     place: Place,
     camera: String,
@@ -184,17 +214,24 @@ async fn carry(
         frames: frames.downgrade(),
     };
     let slot = &place.slot;
+    let mut current = parameters
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .map(Described::new);
     let mut idle = tokio::time::interval(IDLE_CHECK);
     let why = loop {
         tokio::select! {
             frame = source.next_frame() => match frame {
                 Ok(Some(frame)) => {
                     if frame.new_parameters {
-                        *parameters.lock().unwrap_or_else(|p| p.into_inner()) = source.parameters();
+                        let described = source.parameters();
+                        current = described.clone().map(Described::new);
+                        *parameters.lock().unwrap_or_else(|p| p.into_inner()) = described;
                     }
                     // An error means nobody is subscribed; the check below is
                     // the one that decides, under the lock.
-                    let _ = frames.send(frame);
+                    let _ = frames.send((frame, current.clone()));
                     if frames.receiver_count() == 0 && hang_up_if_unwatched(slot, &frames).await {
                         break "the last subscriber left";
                     }
@@ -224,7 +261,7 @@ async fn carry(
 /// good and every later one would join it.
 struct ClearOnExit {
     place: Place,
-    frames: broadcast::WeakSender<Frame>,
+    frames: broadcast::WeakSender<Carried>,
 }
 
 impl Drop for ClearOnExit {
@@ -239,7 +276,7 @@ impl Drop for ClearOnExit {
 
 /// Under the slot's lock, so a viewer cannot join between the count and the
 /// hang-up.
-async fn hang_up_if_unwatched(slot: &Slot, frames: &broadcast::Sender<Frame>) -> bool {
+async fn hang_up_if_unwatched(slot: &Slot, frames: &broadcast::Sender<Carried>) -> bool {
     let mut feed = slot.feed.lock().await;
     if frames.receiver_count() > 0 {
         return false;
@@ -250,8 +287,9 @@ async fn hang_up_if_unwatched(slot: &Slot, frames: &broadcast::Sender<Frame>) ->
 
 /// One subscriber's view of a feed.
 struct FeedSource {
-    frames: broadcast::Receiver<Frame>,
-    parameters: Arc<Mutex<Option<VideoParameters>>>,
+    frames: broadcast::Receiver<Carried>,
+    /// The description of the last frame handed out.
+    current: Option<Arc<Described>>,
     camera: String,
     framing: Framing,
 }
@@ -264,17 +302,14 @@ impl FeedSource {
         if self.framing == Framing::Avcc {
             return frame;
         }
-        let (sets, length_size) = match self.parameters().as_ref() {
-            Some(parameters) => (
-                crate::rtmp::flv::parameter_sets(&parameters.extra_data).unwrap_or_default(),
-                crate::rtmp::flv::nalu_length_size(&parameters.extra_data),
-            ),
+        let (sets, length_size) = match self.current.as_deref() {
+            Some(described) => (described.sets.as_slice(), described.length_size),
             // Nothing has described the stream yet. Convert the framing
             // anyway: a decoder handed start codes can wait for the sets.
-            None => (Vec::new(), 4),
+            None => (&[][..], 4),
         };
         Frame {
-            data: crate::rtmp::flv::to_annex_b(&frame.data, length_size, &sets, frame.keyframe)
+            data: crate::rtmp::flv::to_annex_b(&frame.data, length_size, sets, frame.keyframe)
                 .into(),
             ..frame
         }
@@ -286,7 +321,14 @@ impl FrameSource for FeedSource {
     async fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
         loop {
             match self.frames.recv().await {
-                Ok(frame) => return Ok(Some(self.framed(frame))),
+                Ok((frame, described)) => {
+                    // None only before the camera has described itself at
+                    // all; a frame that re-describes it always carries Some.
+                    if described.is_some() {
+                        self.current = described;
+                    }
+                    return Ok(Some(self.framed(frame)));
+                }
                 // This subscriber fell behind the camera. Skipping ahead beats
                 // ending the session or the recording, and the next key frame
                 // repairs it.
@@ -299,10 +341,9 @@ impl FrameSource for FeedSource {
     }
 
     fn parameters(&self) -> Option<VideoParameters> {
-        self.parameters
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.current
+            .as_ref()
+            .map(|described| described.parameters.clone())
     }
 }
 
@@ -465,6 +506,102 @@ mod tests {
             slot.feed.lock().await.is_none(),
             "the next viewer would join a feed nobody is carrying"
         );
+    }
+
+    /// A camera whose description changes between two key frames.
+    struct Redescribes {
+        script: std::collections::VecDeque<(crate::frames::Frame, crate::frames::VideoParameters)>,
+        current: Option<crate::frames::VideoParameters>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::frames::FrameSource for Redescribes {
+        async fn next_frame(&mut self) -> anyhow::Result<Option<crate::frames::Frame>> {
+            Ok(self.script.pop_front().map(|(frame, parameters)| {
+                self.current = Some(parameters);
+                frame
+            }))
+        }
+        fn parameters(&self) -> Option<crate::frames::VideoParameters> {
+            self.current.clone()
+        }
+    }
+
+    fn described(sps: &[u8], pps: &[u8]) -> crate::frames::VideoParameters {
+        let mut avcc = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(sps);
+        avcc.push(1);
+        avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(pps);
+        crate::frames::VideoParameters {
+            rfc6381_codec: format!("avc1.{:02x}{:02x}{:02x}", sps[1], sps[2], sps[3]),
+            pixel_dimensions: (320, 240),
+            extra_data: avcc,
+            frame_rate: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_read_late_is_framed_with_the_parameters_it_was_sent_with() {
+        // Deferred from utyf's review: the feed kept one copy of the
+        // parameters, replaced when the camera described itself again, and a
+        // subscriber still working through frames sent before that converted
+        // them with the new sets — and a recorder asking for parameters got
+        // the new ones for an old key frame.
+        let old = described(&[0x67, 0x42, 0xe0, 0x1e], &[0x68, 0xce, 0x3c, 0x80]);
+        let new = described(&[0x67, 0x64, 0x00, 0x28], &[0x68, 0xee, 0x3c, 0xb0]);
+        let key = |index: u8, new_parameters: bool| crate::frames::Frame {
+            data: bytes::Bytes::from(vec![0, 0, 0, 2, 0x65, index]),
+            timestamp: i64::from(index) * 3_000,
+            clock_rate: 90_000,
+            keyframe: true,
+            new_parameters,
+        };
+        let slot = std::sync::Arc::new(super::Slot::default());
+        let feed = super::Feed {
+            frames: tokio::sync::broadcast::channel(super::FEED_BUFFER).0,
+            parameters: std::sync::Arc::new(std::sync::Mutex::new(Some(old.clone()))),
+        };
+        let mut viewer = feed.viewer("cam", super::Framing::AnnexB);
+        let mut recorder = feed.viewer("cam", super::Framing::Avcc);
+        let frames = feed.frames.clone();
+        let parameters = std::sync::Arc::clone(&feed.parameters);
+        *slot.feed.lock().await = Some(feed);
+        // Both frames are sent before either subscriber reads one.
+        super::carry(
+            Redescribes {
+                script: [(key(0, false), old.clone()), (key(1, true), new.clone())].into(),
+                current: Some(old.clone()),
+            },
+            frames,
+            parameters,
+            super::Place {
+                feeds: super::Feeds::default(),
+                key: "cam".into(),
+                slot: std::sync::Arc::clone(&slot),
+            },
+            "cam".into(),
+        )
+        .await;
+
+        let first = viewer.next_frame().await.unwrap().unwrap();
+        assert!(
+            first.data.starts_with(&[0, 0, 0, 1, 0x67, 0x42]),
+            "the first key frame went out with the newer SPS: {:02x?}",
+            &first.data[..8]
+        );
+        let second = viewer.next_frame().await.unwrap().unwrap();
+        assert!(second.data.starts_with(&[0, 0, 0, 1, 0x67, 0x64]));
+
+        recorder.next_frame().await.unwrap().unwrap();
+        assert_eq!(
+            recorder.parameters(),
+            Some(old),
+            "the recorder's first key frame"
+        );
+        recorder.next_frame().await.unwrap().unwrap();
+        assert_eq!(recorder.parameters(), Some(new));
     }
 
     /// The NAL unit types in an Annex B frame, in order.

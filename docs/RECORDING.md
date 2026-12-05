@@ -116,8 +116,9 @@ Segments are renamed into place, so a reader never sees half of one.
   Baseline. They are read out of the SPS now, and the same NVR then recorded
   continuously into the ring: High, 1280x720, segments that ffmpeg decodes
   frame for frame, while a browser watching the same camera live shared the
-  recorder's dial. Clipping to a storage plugin has still met no real
-  camera, and no site has run any of it.
+  recorder's dial. The same day a clip cut from that ring, and a recording
+  made on request, went through the storage plugin into MinIO and played
+  back in Firefox (`docs/ARCHIVE.md`). No site has run any of it.
 - **Schedules** have been run across a daylight-saving change, both against
   the IANA database compiled into the tests and against the machine's own
   (`make check-dst`). That found a real bug: the window was worked out by

@@ -12,6 +12,10 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD to the dashboard admin password}
       GATEWAY_TOKEN: ${GATEWAY_TOKEN:-demo-local-token}
       STALE_CAMERA_SECONDS: 75
+      # docs/ALERTS.md: a flapping camera sends one message, not every change.
+      FLAP_TRANSITIONS: ${FLAP_TRANSITIONS:-3}
+      FLAP_WINDOW_SECONDS: ${FLAP_WINDOW_SECONDS:-600}
+      FLAP_SETTLE_SECONDS: ${FLAP_SETTLE_SECONDS:-600}
       PLUGIN_DIR: /config/plugins.d
       DEFAULT_STORAGE_PLUGIN: ${DEFAULT_STORAGE_PLUGIN:-storage-s3}
       DEFAULT_AI_PLUGIN: ${DEFAULT_AI_PLUGIN:-ai-http-adapter}
@@ -162,7 +166,9 @@ services:
 
   minio:
     profiles: ["plugins"]
-    image: minio/minio:latest
+    # MinIO stopped publishing free images to Docker Hub in October 2025;
+    # minio/minio and minio/mc no longer pull. Chainguard builds both.
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
     command: server /data --console-address :9001
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
@@ -175,14 +181,16 @@ services:
 
   minio-init:
     profiles: ["plugins"]
-    image: minio/mc:latest
+    # No shell in this image, so one mc command and Compose's own retry
+    # instead of a loop. MinIO answers cross-origin GETs without a bucket
+    # CORS rule, which is all the dashboard's player needs.
+    image: ${MINIO_CLIENT_IMAGE:-cgr.dev/chainguard/minio-client:latest}
     depends_on:
       - minio
-    entrypoint: >
-      /bin/sh -c "until mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin123}; do sleep 1; done;
-      mc mb --ignore-existing local/${S3_BUCKET:-vms};
-      echo '<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds></CORSRule></CORSConfiguration>' | mc cors set local/${S3_BUCKET:-vms} -;
-      exit 0"
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER:-minioadmin}:${MINIO_ROOT_PASSWORD:-minioadmin123}@minio:9000
+    command: ["mb", "--ignore-existing", "local/${S3_BUCKET:-vms}"]
+    restart: on-failure
 
   storage-plugin:
     profiles: ["plugins"]

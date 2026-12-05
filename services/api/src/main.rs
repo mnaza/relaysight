@@ -3044,7 +3044,7 @@ async fn incident_pass(state: &AppState, now: DateTime<Utc>) {
                                 serde_json::json!({
                                     "gateway_id": record.gateway_id,
                                     "changes": changes,
-                                    "flapping_since": now,
+                                    "flapping_since": crate::flaps::since(now),
                                 }),
                             ),
                         )
@@ -3131,7 +3131,7 @@ async fn settle_flaps(
                 serde_json::json!({
                     "gateway_id": record.gateway_id,
                     "changes": flap.changes,
-                    "flapping_since": flap.started_at,
+                    "flapping_since": crate::flaps::since(flap.started_at),
                     "state": if down { "down" } else { "up" },
                 }),
             ),
@@ -7639,6 +7639,35 @@ mod tests {
             Some(format!("3 changes; down since {} UTC", down_since.format("%H:%M")).as_str())
         );
         assert_eq!(settled.deliveries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_flapping_and_settled_messages_name_the_same_flapping_since() {
+        // One came from the clock, at nanoseconds; the other from the store,
+        // at microseconds. A receiver matching the two by that field never
+        // could (l7y8, from review).
+        let (endpoint, _seen) = fake_sink("sink-1", true).await;
+        let state = state_with_sinks(&[("sink", &endpoint)]).await;
+        let t = Utc::now();
+        three_transitions(&state, t).await;
+        camera_reports(
+            &state,
+            HealthStatus::Offline,
+            t + chrono::Duration::seconds(720),
+        )
+        .await;
+        let events = state.store.recent_events(20).await.unwrap();
+        let since = |kind| {
+            events
+                .iter()
+                .find(|view| view.event.kind == kind)
+                .map(|view| view.event.metadata["flapping_since"].clone())
+                .expect("the event went out")
+        };
+        assert_eq!(
+            since(vms_plugin_sdk::FleetEventKind::CameraFlapping),
+            since(vms_plugin_sdk::FleetEventKind::CameraSettled)
+        );
     }
 
     #[tokio::test]

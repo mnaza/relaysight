@@ -36,18 +36,23 @@ impl FlapSettings {
     /// `FLAP_TRANSITIONS`, `FLAP_WINDOW_SECONDS`, `FLAP_SETTLE_SECONDS`; a
     /// value that does not parse is the default, as every other setting here.
     pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let defaults = Self::default();
         let seconds = |name: &str, default: Duration| {
-            std::env::var(name)
-                .ok()
+            lookup(name)
                 .and_then(|raw| raw.parse::<i64>().ok())
                 .map(Duration::seconds)
                 .unwrap_or(default)
         };
         Self {
-            transitions: std::env::var("FLAP_TRANSITIONS")
-                .ok()
-                .and_then(|raw| raw.parse().ok())
+            // One change is not flapping: read as the least that is, rather
+            // than holding every transition as "1 changes in 10 minutes".
+            transitions: lookup("FLAP_TRANSITIONS")
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .map(|n| if n == 1 { 2 } else { n })
                 .unwrap_or(defaults.transitions),
             window: seconds("FLAP_WINDOW_SECONDS", defaults.window),
             settle: seconds("FLAP_SETTLE_SECONDS", defaults.settle),
@@ -116,6 +121,13 @@ pub async fn verdict(
 /// An open flap whose camera has held one state for the settle window.
 pub fn has_settled(flap: &CameraFlap, settings: &FlapSettings, now: DateTime<Utc>) -> bool {
     flap.settled_at.is_none() && now - flap.last_transition_at >= settings.settle
+}
+
+/// `flapping_since` as both messages carry it: at the precision the store
+/// keeps, so the one sent when it starts and the one sent when it settles,
+/// read back from the store, name the same instant in the same characters.
+pub fn since(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
 pub fn flapping_detail(settings: &FlapSettings, changes: i64) -> String {
@@ -322,6 +334,23 @@ mod tests {
             settled_detail(&flap, true),
             format!("7 changes; down since {} UTC", last.format("%H:%M"))
         );
+    }
+
+    #[test]
+    fn one_transition_is_not_a_flap() {
+        // FLAP_TRANSITIONS=1 made every single change a flap, announced as
+        // "1 changes in 10 minutes". Two is the least that can be flapping.
+        let read = |value: &'static str| {
+            FlapSettings::from_lookup(move |name| {
+                (name == "FLAP_TRANSITIONS").then(|| value.into())
+            })
+        };
+        assert_eq!(read("1").transitions, 2);
+        assert_eq!(read("2").transitions, 2);
+        assert_eq!(read("5").transitions, 5);
+        assert_eq!(read("0").transitions, 0, "zero still turns the rule off");
+        assert_eq!(read("-1").transitions, -1, "so does a negative number");
+        assert_eq!(read("x").transitions, 3, "unparseable is the default");
     }
 
     #[test]

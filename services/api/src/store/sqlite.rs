@@ -1312,25 +1312,35 @@ impl Store for SqliteStore {
         // The camera goes with it. Without this the row stays in the fleet
         // for good: there is no per-camera removal, and retiring it by hand
         // does not hold because telemetry clears `retired_at`.
+        // One transaction: a source half-removed would keep its camera's
+        // flap gone, or its camera in the fleet.
+        let mut tx = self.pool.begin().await?;
         if let Some(row) = sqlx::query("SELECT address FROM video_sources WHERE id = ?1")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
         {
             let address: String = row.try_get("address")?;
+            let camera_id = vms_domain::source_camera_id(&address);
             sqlx::query("UPDATE cameras SET removed_at = ?2 WHERE id = ?1")
-                .bind(vms_domain::source_camera_id(&address))
+                .bind(&camera_id)
                 .bind(ts(&Utc::now()))
-                .execute(&self.pool)
+                .execute(&mut *tx)
+                .await?;
+            // A settled flap is never swept again, so its row would stay.
+            sqlx::query("DELETE FROM camera_flaps WHERE camera_id = ?1")
+                .bind(&camera_id)
+                .execute(&mut *tx)
                 .await?;
         }
         let removed = sqlx::query("DELETE FROM video_sources WHERE id = ?1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if removed.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2681,6 +2691,42 @@ mod tests {
 
         store.delete_all_sessions().await.unwrap();
         assert!(store.session_user("s2", now).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn removing_a_source_takes_its_flap_rows_with_it() {
+        // A settled flap row is never swept again, so one left behind by a
+        // removed camera stayed in the table for good (l7y8, from review).
+        let store = SqliteStore::in_memory().await.unwrap();
+        let now = Utc::now();
+        for (n, settle) in [(1, false), (2, true)] {
+            let address = format!("rtsp://10.0.0.{n}:554/flapping");
+            let camera_id = vms_domain::source_camera_id(&address);
+            store
+                .upsert_fleet_identity(&batch_with_camera("gw-1", &camera_id, "Yard"), now)
+                .await
+                .unwrap();
+            store
+                .add_video_source(&source(&format!("src-{n}"), "gw-1", &address))
+                .await
+                .unwrap();
+            store.start_camera_flap(&camera_id, now, 3).await.unwrap();
+            if settle {
+                store
+                    .settle_camera_flap(&camera_id, now + Duration::seconds(700))
+                    .await
+                    .unwrap();
+            }
+            store
+                .delete_video_source(&format!("src-{n}"))
+                .await
+                .unwrap();
+            assert_eq!(
+                store.camera_flap(&camera_id).await.unwrap(),
+                None,
+                "settled={settle}"
+            );
+        }
     }
 
     #[tokio::test]

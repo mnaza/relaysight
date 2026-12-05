@@ -101,6 +101,11 @@ age. There are no incidents for the first stale-window after the API starts —
 by design, since it has not watched any camera long enough yet to call silence
 unusual.
 
+A camera that goes down and up `FLAP_TRANSITIONS` times (default 3) inside
+`FLAP_WINDOW_SECONDS` (600) sends one `camera_flapping` instead of each change,
+and one `camera_settled` once it has held a state for `FLAP_SETTLE_SECONDS`
+(600). `FLAP_TRANSITIONS=0` turns that off; `docs/ALERTS.md` has the rest.
+
 ## Gateway identity
 
 After a successful enrollment the gateway writes its identity — token,

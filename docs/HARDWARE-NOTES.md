@@ -141,3 +141,13 @@ printed. Only the redacted endpoint appears in the output, which also exercises
 Expect packet loss over the internet. One channel here reported 181 lost packets
 at 11 fps and the other 0 at 20 fps, on the same device in the same minute. That
 is the link, not the code, and the telemetry reporting it is the point.
+
+Measured again on 2026-12-05, six samples thirty seconds apart with nothing
+else dialling: the loss moved between the channels rather than belonging to
+one. Channel 1 went from 605 lost packets at 4.8 fps to none at 24.7 fps in
+one interval while channel 2 went the other way, and in one sample both were
+clean at about 3.3 Mbit/s each. The gateway probes its sources one after
+another, so it is not two of its own dials competing for the uplink. It is the
+link, or the device shedding load, and one recording that day came back with
+only its key frames while the other channel was down to 5 fps
+(`docs/ARCHIVE.md`).
