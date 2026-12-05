@@ -70,9 +70,11 @@ API that cannot be reached leaves a site recording exactly as it was.
 | `RECORDING_DIR` | where the ring lives; defaults to `ring/` inside the state directory |
 | `RECORDING_BUDGET_BYTES` | disk per camera, default 2 GiB |
 
-A continuous policy means one RTSP session per camera, always — the recorder's
-own, beside the probe and any live view. A pushed source (RTMP or SRT) costs
-nothing extra: it is already arriving.
+A continuous policy means one RTSP session per camera, always. Live view of
+the same stream joins it rather than dialling again, and so does a clip
+(`docs/LIVE.md`); the probe still dials on its own. A camera with a substream
+shows that live, which is a second stream on the camera. A pushed source (RTMP
+or SRT) costs nothing extra: it is already arriving.
 
 The budget is a promise about disk, not about hours. How many hours it buys
 depends on the bitrate: 2 GiB is about two and a half hours of a 2 Mbit/s

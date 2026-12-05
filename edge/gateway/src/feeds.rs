@@ -1,10 +1,16 @@
-//! One dial per camera, however many people are watching it live.
+//! One dial per camera, however many people are watching or recording it.
 //!
-//! Every live session used to open its own RTSP session, so five viewers of
-//! one camera were five streams on a recorder that has been measured losing
-//! every camera under three extra (docs/LIVE.md). A feed is one dial, fanned
-//! out to every live session of that camera, and hung up when the last of them
-//! leaves. Recording and the probe still dial on their own.
+//! Every live session used to open its own RTSP session, and the recorder
+//! another, so a camera recorded and watched by five people was six streams on
+//! a recorder that has been measured losing every camera under three extra
+//! (docs/LIVE.md). A feed is one dial, fanned out to everybody who wants that
+//! stream, and hung up when the last of them leaves.
+//!
+//! The dial asks for what the recorder stores — four-byte lengths, parameter
+//! sets out of band — and a live viewer converts each frame to Annex B with the
+//! parameter sets in front of every key frame, which is what a pushed stream
+//! has always had done to it. The probe still dials on its own: it counts lost
+//! RTP packets, which a feed of access units cannot tell it.
 
 use std::{
     collections::HashMap,
@@ -25,9 +31,9 @@ const FEED_BUFFER: usize = 256;
 /// watching, so a stalled camera is not kept dialled for nobody.
 const IDLE_CHECK: Duration = Duration::from_secs(1);
 
-/// The live feeds of one gateway, keyed by what is dialled.
+/// The feeds of one gateway, keyed by what is dialled.
 #[derive(Clone, Default)]
-pub struct LiveFeeds {
+pub struct Feeds {
     feeds: Arc<Mutex<HashMap<String, Arc<Slot>>>>,
 }
 
@@ -37,7 +43,7 @@ pub struct LiveFeeds {
 /// that is ending.
 #[derive(Default)]
 struct Slot {
-    feed: tokio::sync::Mutex<Option<Feed>>,
+    feed: Arc<tokio::sync::Mutex<Option<Feed>>>,
 }
 
 struct Feed {
@@ -46,70 +52,138 @@ struct Feed {
 }
 
 impl Feed {
-    fn viewer(&self, camera: &str) -> FeedSource {
+    fn viewer(&self, camera: &str, framing: Framing) -> FeedSource {
         FeedSource {
             frames: self.frames.subscribe(),
             parameters: Arc::clone(&self.parameters),
             camera: camera.to_owned(),
+            framing,
         }
     }
 }
 
-impl LiveFeeds {
-    /// Frames from this camera, framed for a browser: the feed already running,
-    /// or a new dial when nobody is watching it.
+impl Feeds {
+    /// How many cameras the map holds, dialled or being dialled.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.feeds.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// Frames from this camera in the framing asked for: the feed already
+    /// running, or a new dial when nobody has one open.
     pub async fn subscribe(
         &self,
         url: &str,
         username: Option<&str>,
         password: Option<&str>,
+        framing: Framing,
     ) -> anyhow::Result<Box<dyn FrameSource>> {
         // The credentials are part of what is dialled; the password is not
         // kept, the address and login are enough to tell two dials apart.
         let key = format!("{}\n{url}", username.unwrap_or(""));
         // Fails closed: a URL that cannot be redacted is logged as nothing.
         let camera = crate::rtsp::redacted_endpoint(url).unwrap_or_default();
-        let slot = Arc::clone(
-            self.feeds
+        let (slot, mut feed) = loop {
+            let slot = Arc::clone(self.lock().entry(key.clone()).or_default());
+            let feed = Arc::clone(&slot.feed).lock_owned().await;
+            // A slot is taken out of the map under its own lock, once nobody is
+            // on it. One taken out while this waited for that lock is dead:
+            // dialling into it would be a second dial beside the next slot.
+            if self
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(key)
-                .or_default(),
-        );
-        let mut feed = slot.feed.lock().await;
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                break (slot, feed);
+            }
+        };
         if let Some(running) = feed.as_ref() {
-            info!(camera = %camera, viewers = running.frames.receiver_count() + 1, "joining a live feed already dialled");
-            return Ok(Box::new(running.viewer(&camera)));
+            info!(camera = %camera, subscribers = running.frames.receiver_count() + 1, ?framing, "joining a feed already dialled");
+            return Ok(Box::new(running.viewer(&camera, framing)));
         }
-        let source = RtspSource::open(url, username, password, Framing::AnnexB).await?;
+        let source = match RtspSource::open(url, username, password, Framing::Avcc).await {
+            Ok(source) => source,
+            Err(error) => {
+                self.forget(&key, &slot);
+                return Err(error);
+            }
+        };
         let running = Feed {
             frames: broadcast::channel(FEED_BUFFER).0,
             parameters: Arc::new(Mutex::new(source.parameters())),
         };
-        let viewer = running.viewer(&camera);
+        let viewer = running.viewer(&camera, framing);
         let frames = running.frames.clone();
         let parameters = Arc::clone(&running.parameters);
         *feed = Some(running);
         drop(feed);
-        info!(camera = %camera, "dialled the camera for live view");
-        tokio::spawn(carry(source, frames, parameters, slot, camera));
+        info!(camera = %camera, ?framing, "dialled the camera");
+        let place = Place {
+            feeds: self.clone(),
+            key,
+            slot,
+        };
+        tokio::spawn(carry(source, frames, parameters, place, camera));
         Ok(Box::new(viewer))
+    }
+
+    /// Take a slot out of the map, if it is still the one there. Called with
+    /// the slot's lock held and nothing in it.
+    fn forget(&self, key: &str, slot: &Arc<Slot>) {
+        let mut feeds = self.lock();
+        if feeds
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            feeds.remove(key);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Slot>>> {
+        self.feeds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-/// Reads the camera and hands every frame to whoever is watching, until the
+/// Where a feed lives, so it can take itself out when it ends.
+#[derive(Clone)]
+struct Place {
+    feeds: Feeds,
+    key: String,
+    slot: Arc<Slot>,
+}
+
+impl Place {
+    /// Under the slot's lock: end the feed if it is still this one, and take
+    /// the slot out of the map.
+    async fn clear(&self, frames: Option<&broadcast::Sender<Frame>>) {
+        let mut feed = self.slot.feed.lock().await;
+        if let (Some(running), Some(frames)) = (feed.as_ref(), frames)
+            && running.frames.same_channel(frames)
+        {
+            *feed = None;
+        }
+        if feed.is_none() {
+            self.feeds.forget(&self.key, &self.slot);
+        }
+    }
+}
+
+/// Reads the camera and hands every frame to whoever is subscribed, until the
 /// camera stops or nobody is.
 async fn carry(
     mut source: impl FrameSource,
     frames: broadcast::Sender<Frame>,
     parameters: Arc<Mutex<Option<VideoParameters>>>,
-    slot: Arc<Slot>,
+    place: Place,
     camera: String,
 ) {
     let _backstop = ClearOnExit {
-        slot: Arc::clone(&slot),
+        place: place.clone(),
         frames: frames.downgrade(),
     };
+    let slot = &place.slot;
     let mut idle = tokio::time::interval(IDLE_CHECK);
     let why = loop {
         tokio::select! {
@@ -121,61 +195,45 @@ async fn carry(
                     // An error means nobody is subscribed; the check below is
                     // the one that decides, under the lock.
                     let _ = frames.send(frame);
-                    if frames.receiver_count() == 0 && hang_up_if_unwatched(&slot, &frames).await {
-                        break "the last viewer left";
+                    if frames.receiver_count() == 0 && hang_up_if_unwatched(slot, &frames).await {
+                        break "the last subscriber left";
                     }
                 }
                 Ok(None) => break "the camera ended the stream",
                 Err(error) => {
-                    warn!(camera = %camera, %error, "live feed lost the camera");
+                    warn!(camera = %camera, %error, "a feed lost the camera");
                     break "the camera stopped answering";
                 }
             },
             _ = idle.tick() => {
-                if frames.receiver_count() == 0 && hang_up_if_unwatched(&slot, &frames).await {
-                    break "the last viewer left";
+                if frames.receiver_count() == 0 && hang_up_if_unwatched(slot, &frames).await {
+                    break "the last subscriber left";
                 }
             }
         }
     };
     // However it ended, nobody may join this feed from here on: the next
-    // viewer dials afresh. Dropping the sender ends every viewer still on it.
-    let mut feed = slot.feed.lock().await;
-    if feed
-        .as_ref()
-        .is_some_and(|f| f.frames.same_channel(&frames))
-    {
-        *feed = None;
-    }
-    drop(feed);
-    info!(camera = %camera, why, "hung up the live feed");
+    // subscriber dials afresh. Dropping the sender ends everybody still on it.
+    place.clear(Some(&frames)).await;
+    info!(camera = %camera, why, "hung up the feed");
 }
 
 /// The cleanup at the end of `carry`, for the exit that skips it: a panic in
 /// the RTSP stack. The slot's own copy of the sender is the last thing keeping
-/// the channel open, so without this every viewer would wait on it for good
-/// and every later viewer of the camera would join it.
+/// the channel open, so without this every subscriber would wait on it for
+/// good and every later one would join it.
 struct ClearOnExit {
-    slot: Arc<Slot>,
+    place: Place,
     frames: broadcast::WeakSender<Frame>,
 }
 
 impl Drop for ClearOnExit {
     fn drop(&mut self) {
-        let slot = Arc::clone(&self.slot);
+        let place = self.place.clone();
         let frames = self.frames.clone();
         // A lock that cannot be awaited in a destructor, so it is taken in a
         // task. A slot already cleared, or holding a newer feed, is left as is.
-        tokio::spawn(async move {
-            let mut feed = slot.feed.lock().await;
-            let ours = match (feed.as_ref(), frames.upgrade()) {
-                (Some(running), Some(frames)) => running.frames.same_channel(&frames),
-                _ => false,
-            };
-            if ours {
-                *feed = None;
-            }
-        });
+        tokio::spawn(async move { place.clear(frames.upgrade().as_ref()).await });
     }
 }
 
@@ -190,11 +248,37 @@ async fn hang_up_if_unwatched(slot: &Slot, frames: &broadcast::Sender<Frame>) ->
     true
 }
 
-/// One live session's view of a feed.
+/// One subscriber's view of a feed.
 struct FeedSource {
     frames: broadcast::Receiver<Frame>,
     parameters: Arc<Mutex<Option<VideoParameters>>>,
     camera: String,
+    framing: Framing,
+}
+
+impl FeedSource {
+    /// The feed carries AVCC. A browser needs Annex B with SPS and PPS in
+    /// front of every key frame, or it receives the stream and decodes none
+    /// of it, so those are taken from the parameters the camera described.
+    fn framed(&self, frame: Frame) -> Frame {
+        if self.framing == Framing::Avcc {
+            return frame;
+        }
+        let (sets, length_size) = match self.parameters().as_ref() {
+            Some(parameters) => (
+                crate::rtmp::flv::parameter_sets(&parameters.extra_data).unwrap_or_default(),
+                crate::rtmp::flv::nalu_length_size(&parameters.extra_data),
+            ),
+            // Nothing has described the stream yet. Convert the framing
+            // anyway: a decoder handed start codes can wait for the sets.
+            None => (Vec::new(), 4),
+        };
+        Frame {
+            data: crate::rtmp::flv::to_annex_b(&frame.data, length_size, &sets, frame.keyframe)
+                .into(),
+            ..frame
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -202,11 +286,12 @@ impl FrameSource for FeedSource {
     async fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
         loop {
             match self.frames.recv().await {
-                Ok(frame) => return Ok(Some(frame)),
-                // This viewer fell behind the camera. Skipping ahead beats
-                // ending the session, and the next key frame repairs it.
+                Ok(frame) => return Ok(Some(self.framed(frame))),
+                // This subscriber fell behind the camera. Skipping ahead beats
+                // ending the session or the recording, and the next key frame
+                // repairs it.
                 Err(broadcast::error::RecvError::Lagged(frames)) => {
-                    warn!(camera = %self.camera, frames, "a live viewer fell behind the feed");
+                    warn!(camera = %self.camera, frames, framing = ?self.framing, "a subscriber fell behind the feed");
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(None),
             }
@@ -225,9 +310,9 @@ impl FrameSource for FeedSource {
 mod tests {
     use std::time::Duration;
 
-    use super::LiveFeeds;
+    use super::Feeds;
     use crate::fake_camera::FakeCamera;
-    use crate::frames::FrameSource as _;
+    use crate::frames::{FrameSource as _, Framing};
 
     async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -240,9 +325,15 @@ mod tests {
     #[tokio::test]
     async fn two_viewers_of_one_camera_are_one_dial() {
         let camera = FakeCamera::start_endless().await.unwrap();
-        let feeds = LiveFeeds::default();
-        let mut first = feeds.subscribe(&camera.url, None, None).await.unwrap();
-        let mut second = feeds.subscribe(&camera.url, None, None).await.unwrap();
+        let feeds = Feeds::default();
+        let mut first = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
+        let mut second = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
         assert!(first.next_frame().await.unwrap().is_some());
         assert!(second.next_frame().await.unwrap().is_some());
         assert_eq!(
@@ -255,10 +346,10 @@ mod tests {
     #[tokio::test]
     async fn viewers_arriving_during_the_dial_wait_for_it_instead_of_dialling() {
         let camera = FakeCamera::start_endless().await.unwrap();
-        let feeds = LiveFeeds::default();
+        let feeds = Feeds::default();
         let (first, second) = tokio::join!(
-            feeds.subscribe(&camera.url, None, None),
-            feeds.subscribe(&camera.url, None, None),
+            feeds.subscribe(&camera.url, None, None, Framing::AnnexB),
+            feeds.subscribe(&camera.url, None, None, Framing::AnnexB),
         );
         let (mut first, mut second) = (first.unwrap(), second.unwrap());
         assert!(first.next_frame().await.unwrap().is_some());
@@ -269,9 +360,15 @@ mod tests {
     #[tokio::test]
     async fn the_camera_is_hung_up_when_the_last_viewer_leaves() {
         let camera = FakeCamera::start_endless().await.unwrap();
-        let feeds = LiveFeeds::default();
-        let mut first = feeds.subscribe(&camera.url, None, None).await.unwrap();
-        let mut second = feeds.subscribe(&camera.url, None, None).await.unwrap();
+        let feeds = Feeds::default();
+        let mut first = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
+        let mut second = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
         assert!(first.next_frame().await.unwrap().is_some());
         drop(first);
 
@@ -288,7 +385,10 @@ mod tests {
         .await;
 
         // The next viewer gets a dial of their own, not a dead feed.
-        let mut again = feeds.subscribe(&camera.url, None, None).await.unwrap();
+        let mut again = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
         assert!(again.next_frame().await.unwrap().is_some());
         assert_eq!(camera.plays(), 2);
     }
@@ -296,9 +396,15 @@ mod tests {
     #[tokio::test]
     async fn a_camera_that_ends_its_stream_ends_every_viewer() {
         let camera = FakeCamera::start(false).await.unwrap();
-        let feeds = LiveFeeds::default();
-        let mut first = feeds.subscribe(&camera.url, None, None).await.unwrap();
-        let mut second = feeds.subscribe(&camera.url, None, None).await.unwrap();
+        let feeds = Feeds::default();
+        let mut first = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
+        let mut second = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
         for viewer in [&mut first, &mut second] {
             let ended = tokio::time::timeout(Duration::from_secs(10), async {
                 while viewer.next_frame().await.unwrap().is_some() {}
@@ -333,7 +439,7 @@ mod tests {
             frames: tokio::sync::broadcast::channel(super::FEED_BUFFER).0,
             parameters: Default::default(),
         };
-        let mut viewer = feed.viewer("cam");
+        let mut viewer = feed.viewer("cam", super::Framing::AnnexB);
         let frames = feed.frames.clone();
         let parameters = std::sync::Arc::clone(&feed.parameters);
         *slot.feed.lock().await = Some(feed);
@@ -341,7 +447,11 @@ mod tests {
             Panics,
             frames,
             parameters,
-            std::sync::Arc::clone(&slot),
+            super::Place {
+                feeds: super::Feeds::default(),
+                key: "cam".into(),
+                slot: std::sync::Arc::clone(&slot),
+            },
             "cam".into(),
         ))
         .await;
@@ -357,13 +467,131 @@ mod tests {
         );
     }
 
+    /// The NAL unit types in an Annex B frame, in order.
+    fn annex_b_types(data: &[u8]) -> Vec<u8> {
+        let mut types = Vec::new();
+        let mut at = 0;
+        while at + 4 < data.len() {
+            if data[at..at + 4] == [0, 0, 0, 1] {
+                types.push(data[at + 4] & 0x1f);
+                at += 4;
+            } else {
+                at += 1;
+            }
+        }
+        types
+    }
+
+    /// The NAL unit types in an AVCC frame, or `None` if the lengths do not
+    /// add up to the frame.
+    fn avcc_types(data: &[u8]) -> Option<Vec<u8>> {
+        let mut types = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            let length = u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
+            at += 4;
+            types.push(*data.get(at)? & 0x1f);
+            at += length;
+        }
+        (at == data.len()).then_some(types)
+    }
+
+    async fn first_key_frame(source: &mut dyn crate::frames::FrameSource) -> crate::frames::Frame {
+        loop {
+            let frame = source.next_frame().await.unwrap().expect("the feed ended");
+            if frame.keyframe {
+                return frame;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorder_and_a_live_viewer_of_one_camera_are_one_dial() {
+        let camera = FakeCamera::start_endless().await.unwrap();
+        let feeds = Feeds::default();
+        let mut recorder = feeds
+            .subscribe(&camera.url, None, None, Framing::Avcc)
+            .await
+            .unwrap();
+        let mut viewer = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
+
+        // Each gets the framing it asked for, off the one dial.
+        let stored = first_key_frame(recorder.as_mut()).await;
+        let watched = first_key_frame(viewer.as_mut()).await;
+        assert!(
+            avcc_types(&stored.data).is_some_and(|types| types.contains(&5)),
+            "the recorder was not handed length-prefixed NAL units"
+        );
+        assert!(
+            annex_b_types(&watched.data).contains(&5),
+            "the viewer was not handed start codes"
+        );
+        assert!(recorder.parameters().is_some());
+        assert_eq!(camera.plays(), 1, "recording and watching were two dials");
+    }
+
+    #[tokio::test]
+    async fn a_viewer_of_a_shared_dial_gets_parameter_sets_on_every_key_frame() {
+        // The camera puts them in the SDP only, so anything in band in front
+        // of a key frame was put there by the gateway. Without them a browser
+        // receives the stream and decodes none of it.
+        let camera = FakeCamera::start_with(false, crate::fake_camera::ParameterSets::SdpOnly)
+            .await
+            .unwrap();
+        let feeds = Feeds::default();
+        let mut _recorder = feeds
+            .subscribe(&camera.url, None, None, Framing::Avcc)
+            .await
+            .unwrap();
+        let mut viewer = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
+        let key = first_key_frame(viewer.as_mut()).await;
+        let types = annex_b_types(&key.data);
+        assert_eq!(
+            &types[..2],
+            &[7, 8],
+            "a key frame without SPS and PPS in front: {types:?}"
+        );
+        assert_eq!(camera.plays(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_camera_nobody_watches_leaves_nothing_behind() {
+        // A gateway runs for months; every camera ever watched or recorded
+        // must not stay in the map once nobody is.
+        let camera = FakeCamera::start_endless().await.unwrap();
+        let feeds = Feeds::default();
+        let mut viewer = feeds
+            .subscribe(&camera.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
+        assert!(viewer.next_frame().await.unwrap().is_some());
+        drop(viewer);
+        eventually("the camera was not hung up", || camera.streaming() == 0).await;
+        eventually("the hung-up camera is still in the map", || {
+            feeds.len() == 0
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn different_cameras_are_different_dials() {
         let one = FakeCamera::start_endless().await.unwrap();
         let other = FakeCamera::start_endless().await.unwrap();
-        let feeds = LiveFeeds::default();
-        let mut a = feeds.subscribe(&one.url, None, None).await.unwrap();
-        let mut b = feeds.subscribe(&other.url, None, None).await.unwrap();
+        let feeds = Feeds::default();
+        let mut a = feeds
+            .subscribe(&one.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
+        let mut b = feeds
+            .subscribe(&other.url, None, None, Framing::AnnexB)
+            .await
+            .unwrap();
         assert!(a.next_frame().await.unwrap().is_some());
         assert!(b.next_frame().await.unwrap().is_some());
         assert_eq!((one.plays(), other.plays()), (1, 1));

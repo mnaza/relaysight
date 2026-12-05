@@ -107,11 +107,12 @@ impl Recorders {
         let stop = Arc::new(Notify::new());
         let waiting = Arc::clone(&stop);
         let ingest = config.ingest.clone();
+        let feeds = config.feeds.clone();
         let task_source = source.clone();
         let task_camera = camera_id.clone();
         let handle = tokio::spawn(async move {
             loop {
-                match open(&task_source, &ingest).await {
+                match open(&task_source, &ingest, &feeds).await {
                     Ok(mut frames) => {
                         if let Err(error) = ring.record(frames.as_mut(), &waiting).await {
                             warn!(camera_id = %task_camera, %error, "continuous recording ended");
@@ -167,6 +168,7 @@ fn same_source(one: &CameraSource, other: &CameraSource) -> bool {
 async fn open(
     source: &CameraSource,
     ingest: &crate::ingest::Ingest,
+    feeds: &crate::feeds::Feeds,
 ) -> anyhow::Result<Box<dyn FrameSource>> {
     match &source.push_key {
         // Already arriving: nothing to dial, and nothing to wait for but a
@@ -174,17 +176,20 @@ async fn open(
         Some(key) => Ok(Box::new(ingest.subscribe(key).ok_or_else(|| {
             anyhow::anyhow!("nothing is publishing to stream key {key}")
         })?)),
-        None => Ok(Box::new(
-            crate::frames::RtspSource::open(
-                &source.rtsp_uri,
-                source.username.as_deref(),
-                source.password.as_deref(),
-                // The recorder's framing: four-byte lengths, parameters out of
-                // band, which is what fMP4 stores.
-                crate::frames::Framing::Avcc,
-            )
-            .await?,
-        )),
+        // The same dial anyone watching this stream live is on, or a new one
+        // they will join.
+        None => {
+            feeds
+                .subscribe(
+                    &source.rtsp_uri,
+                    source.username.as_deref(),
+                    source.password.as_deref(),
+                    // The recorder's framing: four-byte lengths, parameters
+                    // out of band, which is what fMP4 stores.
+                    crate::frames::Framing::Avcc,
+                )
+                .await
+        }
     }
 }
 
@@ -243,6 +248,49 @@ mod tests {
 
         recorders.stop_all();
         assert_eq!(recorders.recording(), 0);
+    }
+
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_camera_recorded_and_watched_is_dialled_once() {
+        // The recorder this was measured on loses every camera under three
+        // extra streams (docs/LIVE.md); recording one camera and watching it
+        // used to be two.
+        let camera = crate::fake_camera::FakeCamera::start_endless()
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mut recorders = Recorders::new();
+        recorders.reconcile(&[("cam-1".into(), source(&camera.url))], &config);
+        eventually("the recorder never dialled", || camera.streaming() == 1).await;
+
+        let mut viewer = config
+            .feeds
+            .subscribe(&camera.url, None, None, crate::frames::Framing::AnnexB)
+            .await
+            .unwrap();
+        assert!(viewer.next_frame().await.unwrap().is_some());
+        assert_eq!(
+            camera.plays(),
+            1,
+            "watching a recorded camera dialled it again"
+        );
+
+        // Both gone: nothing keeps the camera dialled.
+        recorders.stop_all();
+        drop(viewer);
+        eventually("the camera is still dialled for nobody", || {
+            camera.streaming() == 0
+        })
+        .await;
     }
 
     #[tokio::test]

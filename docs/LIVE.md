@@ -140,11 +140,25 @@ rather than starting a second one. A viewer joining a stream already running
 starts at its next key frame, so the picture can take up to one key-frame
 interval longer to appear than it did for the first viewer. If the camera
 drops the stream, everybody on it is ended together, and the next viewer
-dials afresh. The gateway's log says which happened: `dialled the camera for
-live view`, `joining a live feed already dialled`, `hung up the live feed`.
+dials afresh. The gateway's log says which happened: `dialled the camera`,
+`joining a feed already dialled`, `hung up the feed`.
 This is tested against the fake camera in `fake_camera.rs`, which speaks real
 RTSP over TCP; it has not met the NVR. Pushed streams were always shared this
 way.
+
+**Recording shares that dial too** (since 2026-12-04): the continuous
+recorder and a recorded clip join the stream live view is on, and live view
+joins theirs, so a camera that is recorded and watched is one stream on the
+recorder where it used to be two. They share it only when they want the same
+stream. A camera with a substream records the main stream and shows the
+substream live, which are two streams on the camera however they are dialled;
+a camera added by RTSP address, or with no substream, is one. The dial asks for
+what the recorder stores, and each live viewer is handed Annex B with the
+parameter sets in front of every key frame, the conversion a pushed stream has
+always had. A recorder or clip that joins a stream already running starts at
+its next key frame, as a viewer does. The probe still dials on its own,
+because it counts lost RTP packets and a shared stream of frames cannot tell
+it.
 
 **`LIVE_MAX_SESSIONS` caps the sessions a gateway carries at once**, four
 unless set. Since 2026-11-17 any viewer may open one, so without a cap the
@@ -223,9 +237,8 @@ can still be recording every camera on it.
   own included (`docs/USERS.md`).
 - A gateway dials a camera once however many are watching it, and carries at
   most `LIVE_MAX_SESSIONS` live sessions at once (above). Media observability
-  is still to do before large fan-out. Recording and the probe still dial on
-  their own, so a camera that is recorded and watched is two streams; live
-  could read the ring recorder's stream instead, and does not yet.
+  is still to do before large fan-out. Recording shares the same dial; the
+  probe still dials on its own (above).
 - H.265 requires transcoding or a browser-specific compatibility path and is deliberately out of the zero-transcode MVP.
 
 ## Is it working?

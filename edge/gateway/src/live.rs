@@ -88,7 +88,7 @@ pub enum LiveMedia {
     Pushed(Box<dyn crate::frames::FrameSource>),
     /// A camera dialled once for everybody watching it (`feeds.rs`).
     Shared {
-        feeds: crate::feeds::LiveFeeds,
+        feeds: crate::feeds::Feeds,
         url: String,
         username: Option<String>,
         password: Option<String>,
@@ -109,7 +109,12 @@ impl LiveMedia {
                 password,
             } => {
                 feeds
-                    .subscribe(&url, username.as_deref(), password.as_deref())
+                    .subscribe(
+                        &url,
+                        username.as_deref(),
+                        password.as_deref(),
+                        crate::frames::Framing::AnnexB,
+                    )
                     .await
             }
         }
@@ -878,7 +883,7 @@ mod tests {
 
         let answer = super::start_h264(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -937,7 +942,7 @@ mod tests {
             let browser = FakeBrowser::offer().await.unwrap();
             let answer = super::start_h264(
                 LiveMedia::Shared {
-                    feeds: crate::feeds::LiveFeeds::default(),
+                    feeds: crate::feeds::Feeds::default(),
                     url: camera.url.clone(),
                     username: None,
                     password: None,
@@ -1043,7 +1048,7 @@ mod tests {
         let camera = FakeCamera::start(false).await.unwrap();
         super::start_h264(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1142,7 +1147,7 @@ mod tests {
         let start = |offer: String, seconds: u32| {
             super::start_h264(
                 LiveMedia::Shared {
-                    feeds: crate::feeds::LiveFeeds::default(),
+                    feeds: crate::feeds::Feeds::default(),
                     url: camera.url.clone(),
                     username: None,
                     password: None,
@@ -1214,7 +1219,7 @@ mod tests {
         let browser = FakeBrowser::offer().await.unwrap();
         let answer = super::start_h264(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url,
                 username: None,
                 password: None,
@@ -1255,7 +1260,7 @@ mod tests {
         // The whole path, twice over one camera: each browser decodes, and the
         // camera was asked for one stream.
         let camera = FakeCamera::start_endless().await.unwrap();
-        let feeds = crate::feeds::LiveFeeds::default();
+        let feeds = crate::feeds::Feeds::default();
         let mut browsers = Vec::new();
         for _ in 0..2 {
             let browser = FakeBrowser::offer().await.unwrap();
@@ -1294,7 +1299,7 @@ mod tests {
         let slots = super::LiveSlots::new(1);
         super::start_h264(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1350,7 +1355,7 @@ mod tests {
         let browser = FakeBrowser::offer().await.unwrap();
         let error = super::start_h264(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1376,7 +1381,7 @@ mod tests {
         let browser = FakeBrowser::offer().await.unwrap();
         let answer = super::start_h264(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1569,7 +1574,7 @@ mod tests {
         let started = std::time::Instant::now();
         let (answer, _) = super::start_h264_with(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1620,7 +1625,7 @@ mod tests {
 
         let (answer, _) = super::start_h264_with(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,
@@ -1682,7 +1687,7 @@ mod tests {
 
         let (answer, bridges) = super::start_h264_with(
             LiveMedia::Shared {
-                feeds: crate::feeds::LiveFeeds::default(),
+                feeds: crate::feeds::Feeds::default(),
                 url: camera.url.clone(),
                 username: None,
                 password: None,

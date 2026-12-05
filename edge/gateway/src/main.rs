@@ -102,7 +102,7 @@ struct Config {
     /// How many live sessions this gateway carries at once: `LIVE_MAX_SESSIONS`.
     live_slots: crate::live::LiveSlots,
     /// One dial per camera, shared by every live session of it.
-    live_feeds: crate::feeds::LiveFeeds,
+    feeds: crate::feeds::Feeds,
 }
 
 impl Config {
@@ -164,7 +164,7 @@ impl Config {
                 .unwrap_or_else(|_| "Manual RTSP camera".into()),
             ingest: crate::ingest::Ingest::new(),
             live_slots: crate::live::LiveSlots::from_env(),
-            live_feeds: crate::feeds::LiveFeeds::default(),
+            feeds: crate::feeds::Feeds::default(),
             recording_dir: env::var("RECORDING_DIR").ok().map(std::path::PathBuf::from),
             cutting: crate::schedule::Cutting::default(),
             recording_budget_bytes: env::var("RECORDING_BUDGET_BYTES")
@@ -1591,6 +1591,7 @@ async fn execute_command(
                 }
                 None => {
                     archive::record_h264_cmaf(
+                        &config.feeds,
                         &source.rtsp_uri,
                         source.username.as_deref(),
                         source.password.as_deref(),
@@ -1708,7 +1709,7 @@ async fn execute_command(
                         .ok_or_else(|| anyhow!("nothing is publishing to stream key {key}"))?,
                 )),
                 None => live::LiveMedia::Shared {
-                    feeds: config.live_feeds.clone(),
+                    feeds: config.feeds.clone(),
                     url: source.live_rtsp_uri,
                     username: source.username,
                     password: source.password,
@@ -2883,7 +2884,7 @@ mod tests {
             onvif_hosts: Vec::new(),
             ingest: crate::ingest::Ingest::new(),
             live_slots: crate::live::LiveSlots::default(),
-            live_feeds: crate::feeds::LiveFeeds::default(),
+            feeds: crate::feeds::Feeds::default(),
             recording_dir: None,
             recording_budget_bytes: 2 * 1024 * 1024 * 1024,
             cutting: crate::schedule::Cutting::default(),

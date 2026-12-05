@@ -29,16 +29,19 @@ pub struct CmafRecording {
 }
 
 pub async fn record_h264_cmaf(
+    feeds: &crate::feeds::Feeds,
     raw_url: &str,
     username: Option<&str>,
     password: Option<&str>,
     total_duration: Duration,
     target_segment_duration: Duration,
 ) -> anyhow::Result<CmafRecording> {
-    let mut source =
-        crate::frames::RtspSource::open(raw_url, username, password, crate::frames::Framing::Avcc)
-            .await?;
-    record_from(&mut source, total_duration, target_segment_duration).await
+    // The dial anybody watching or recording this camera is already on, if
+    // there is one.
+    let mut source = feeds
+        .subscribe(raw_url, username, password, crate::frames::Framing::Avcc)
+        .await?;
+    record_from(source.as_mut(), total_duration, target_segment_duration).await
 }
 
 /// The recorder itself, over anything that yields H.264: an RTSP camera, a
@@ -187,6 +190,7 @@ mod tests {
         // fMP4 segmenting. None of it was reachable before the fake camera.
         let camera = crate::fake_camera::FakeCamera::start(false).await.unwrap();
         let recording = super::record_h264_cmaf(
+            &crate::feeds::Feeds::default(),
             &camera.url,
             None,
             None,
@@ -229,12 +233,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_clip_of_a_camera_being_watched_is_not_a_second_dial() {
+        let camera = crate::fake_camera::FakeCamera::start_endless()
+            .await
+            .unwrap();
+        let feeds = crate::feeds::Feeds::default();
+        let mut viewer = feeds
+            .subscribe(&camera.url, None, None, crate::frames::Framing::AnnexB)
+            .await
+            .unwrap();
+        assert!(
+            crate::frames::FrameSource::next_frame(viewer.as_mut())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let recording = super::record_h264_cmaf(
+            &feeds,
+            &camera.url,
+            None,
+            None,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("a clip of a camera somebody is watching");
+        assert!(!recording.segments.is_empty());
+        assert_eq!(camera.plays(), 1, "the clip dialled the camera again");
+    }
+
+    #[tokio::test]
     async fn recording_reports_failure_rather_than_an_empty_recording() {
         // A camera that refuses the session must surface as an error; an empty
         // recording would be stored as a successful one.
         let camera = crate::fake_camera::FakeCamera::start(true).await.unwrap();
         assert!(
             super::record_h264_cmaf(
+                &crate::feeds::Feeds::default(),
                 &camera.url,
                 None,
                 None,
@@ -260,6 +295,7 @@ mod tests {
                 .await
                 .unwrap();
             let recording = super::record_h264_cmaf(
+                &crate::feeds::Feeds::default(),
                 &camera.url,
                 None,
                 None,
