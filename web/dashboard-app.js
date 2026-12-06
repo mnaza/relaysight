@@ -658,6 +658,37 @@ export async function startDashboard({ brand, locale, dict }) {
     });
   }
 
+  function removeBuffer(sourceBuffer, from, to) {
+    return new Promise((resolve, reject) => {
+      const done = () => { sourceBuffer.removeEventListener('error', failed); resolve(); };
+      const failed = () => { sourceBuffer.removeEventListener('updateend', done); reject(new Error('MediaSource remove failed')); };
+      sourceBuffer.addEventListener('updateend', done, {once:true});
+      sourceBuffer.addEventListener('error', failed, {once:true});
+      try { sourceBuffer.remove(from, to); } catch (error) {
+        sourceBuffer.removeEventListener('updateend', done);
+        sourceBuffer.removeEventListener('error', failed);
+        reject(error);
+      }
+    });
+  }
+
+  /// Append, making room when the browser's buffer is full: drop what has
+  /// already been watched (keeping ten seconds to step back into), or wait for
+  /// playback to move on when nothing has been watched yet.
+  async function appendWithin(video, sourceBuffer, bytes) {
+    for (;;) {
+      try {
+        return await appendBuffer(sourceBuffer, bytes);
+      } catch (error) {
+        if (error?.name !== 'QuotaExceededError') throw error;
+        const from = video.buffered.length ? video.buffered.start(0) : 0;
+        const to = video.currentTime - 10;
+        if (to > from) await removeBuffer(sourceBuffer, from, to);
+        else await new Promise(resolve => video.addEventListener('timeupdate', resolve, {once:true}));
+      }
+    }
+  }
+
   async function fetchMediaBytes(url, headers = {}) {
     const response = await fetch(url, {headers});
     if (!response.ok) throw new Error(`storage HTTP ${response.status}`);
@@ -671,6 +702,7 @@ export async function startDashboard({ brand, locale, dict }) {
     status.hidden = false;
     status.textContent = t(dict,'app.archive.loading');
     video.hidden = true;
+    let objectUrl = null;
     try {
       const manifest = await tryJson(`api/v1/recordings/${encodeURIComponent(recordingId)}/playback`, 6000);
       if (!('MediaSource' in window) || !MediaSource.isTypeSupported(manifest.mime_type)) {
@@ -681,7 +713,7 @@ export async function startDashboard({ brand, locale, dict }) {
         activeArchiveObjectUrl = null;
       }
       const mediaSource = new MediaSource();
-      const objectUrl = URL.createObjectURL(mediaSource);
+      objectUrl = URL.createObjectURL(mediaSource);
       activeArchiveObjectUrl = objectUrl;
       video.src = objectUrl;
       await new Promise((resolve, reject) => {
@@ -690,14 +722,33 @@ export async function startDashboard({ brand, locale, dict }) {
       });
       const sourceBuffer = mediaSource.addSourceBuffer(manifest.mime_type);
       await appendBuffer(sourceBuffer, await fetchMediaBytes(manifest.init_url, manifest.init_headers));
+      // Play as soon as there is something to play, and keep appending behind
+      // it: ten minutes at 3 Mbit/s is more than a browser will buffer at once
+      // (Firefox refused the 81st of 126 segments).
+      let started = false;
+      const start = () => {
+        if (started) return;
+        started = true;
+        // A clip cut from a gateway's ring keeps the decode times of the
+        // session it was recorded in, so its video can start minutes in.
+        // Playing from zero would wait there for video that never comes.
+        if (video.buffered.length) video.currentTime = video.buffered.start(0);
+        status.hidden = true;
+        video.hidden = false;
+        video.play().catch(() => {});
+      };
       for (const segment of manifest.segments) {
-        await appendBuffer(sourceBuffer, await fetchMediaBytes(segment.url, segment.headers));
+        // Another recording was opened: this one is no longer wanted.
+        if (activeArchiveObjectUrl !== objectUrl) return;
+        await appendWithin(video, sourceBuffer, await fetchMediaBytes(segment.url, segment.headers));
+        start();
       }
       if (mediaSource.readyState === 'open') mediaSource.endOfStream();
-      status.hidden = true;
-      video.hidden = false;
-      await video.play().catch(() => {});
+      start();
     } catch (error) {
+      // A recording left for another fails once its MediaSource is detached;
+      // the status line belongs to the one being watched now.
+      if (objectUrl && activeArchiveObjectUrl !== objectUrl) return;
       status.hidden = false;
       status.textContent = `${t(dict,'app.archive.playError')}: ${error.message}`;
     }
