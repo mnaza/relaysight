@@ -188,46 +188,10 @@ echo "    publishing, camera is healthy"
 fi
 
 echo "5/9 serving the dashboard origin on $WEB_PORT"
-# The browser needs one origin for the page and the API: a session cookie is
-# origin-scoped, and the real deployment puts nginx in front of both.
-cat > "$work/serve.py" <<PY
-import http.server, sys, urllib.error, urllib.request
-API = "$API"
-ROOT, PORT = sys.argv[1], int(sys.argv[2])
-class Handler(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *a, **k):
-        super().__init__(*a, directory=ROOT, **k)
-    def _proxy(self, body=None):
-        request = urllib.request.Request(API + self.path, data=body, method=self.command)
-        for header in ("content-type", "cookie"):
-            if self.headers.get(header):
-                request.add_header(header, self.headers[header])
-        try:
-            with urllib.request.urlopen(request) as upstream:
-                self.send_response(upstream.status)
-                for key, value in upstream.getheaders():
-                    if key.lower() not in ("transfer-encoding", "connection"):
-                        self.send_header(key, value)
-                self.end_headers()
-                self.wfile.write(upstream.read())
-        except urllib.error.HTTPError as err:
-            self.send_response(err.code)
-            for key, value in err.headers.items():
-                if key.lower() not in ("transfer-encoding", "connection"):
-                    self.send_header(key, value)
-            self.end_headers()
-            self.wfile.write(err.read() or b"")
-    def do_GET(self):
-        self._proxy() if self.path.startswith("/api/") else super().do_GET()
-    def do_POST(self):
-        self._proxy(self.rfile.read(int(self.headers.get("content-length") or 0)))
-    def log_message(self, *a):
-        pass
-http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
-PY
+# The browser needs one origin for the page and the API: scripts/same-origin.py.
 mkdir -p "$work/web"
 sed -e "s|@PASSWORD@|$ADMIN_PASSWORD|" scripts/live-check-page.html > "$work/web/index.html"
-python3 "$work/serve.py" "$work/web" "$WEB_PORT" >"$work/web.log" 2>&1 &
+python3 scripts/same-origin.py "$work/web" "$WEB_PORT" "$API" >"$work/web.log" 2>&1 &
 web_pid=$!
 wait_for "curl -fs -o /dev/null http://127.0.0.1:$WEB_PORT/" || { echo "the page did not come up" >&2; exit 1; }
 
@@ -288,7 +252,7 @@ io.open(path, "w", encoding="utf-8").write(
     html.replace(anchor, '<script type="module" src="wall-check.js"></script>\n  ' + anchor, 1))
 ZPYZ
 cp "$work/wall/app.html" "$work/wall/index.html"
-python3 "$work/serve.py" "$work/wall" "$WALL_PORT" >"$work/wall-web.log" 2>&1 &
+python3 scripts/same-origin.py "$work/wall" "$WALL_PORT" "$API" >"$work/wall-web.log" 2>&1 &
 wall_web_pid=$!
 wait_for "curl -fs -o /dev/null http://127.0.0.1:$WALL_PORT/" || { echo "the dashboard did not come up" >&2; cat "$work/wall-web.log" >&2; exit 1; }
 # Headless Firefox ignores the page's own window.close(), so each browser step

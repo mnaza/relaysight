@@ -1,4 +1,4 @@
-.PHONY: web community plugins edge demo demo-community demo-commercial demo-fleet gateway-image check-web check-relay check-gateway-relay check-editions check-installer check-ingest check-plugin check-plugin-mtls check-sso check-sso-keycloak check-ring-full check-dst check-restore check-alert check-alert-chat check-live check-vps
+.PHONY: web community plugins edge demo demo-community demo-commercial demo-fleet gateway-image check-web check-relay check-gateway-relay check-editions check-installer check-ingest check-plugin check-plugin-mtls check-sso check-sso-keycloak check-ring-full check-dst check-restore check-alert check-alert-chat check-live check-archive-play check-vps
 
 # Which plan the stand-in entitlement service hands out: hosted-free or pro.
 PLAN ?= hosted-free
@@ -85,6 +85,9 @@ check-restore:
 	./scripts/check-restore.sh
 
 # Live video from a fake camera to decoded frames in a real headless Firefox.
+check-archive-play:
+	./scripts/check-archive-play.sh
+
 check-live:
 	./scripts/check-live.sh
 

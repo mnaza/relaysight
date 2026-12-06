@@ -119,7 +119,7 @@ Segments are renamed into place, so a reader never sees half of one.
   recorder's dial. The same day a clip cut from that ring, and a recording
   made on request, went through the storage plugin into MinIO and played
   back in Firefox (`docs/ARCHIVE.md`). No site has run any of it.
-- **Left recording that NVR, from 2026-12-05.** One camera on a continuous
+- **A day against that NVR, from 2026-12-05.** One camera on a continuous
   policy with a 512 MiB ring, which at its 3 Mbit/s turns over about every
   24 minutes. The ring reached its budget in 21 minutes and held it — 510 of
   512 MiB at every hourly check, the oldest dropped, no gap inside what it
@@ -130,7 +130,12 @@ Segments are renamed into place, so a reader never sees half of one.
   restarted. What it did badly in between was dial it every thirteen
   seconds: 582 identical warnings, at a device with no headroom. It backs
   off now as the probe does, five seconds doubling to five minutes, and
-  logs an outage once.
+  logs an outage once. Over the first 24 hours the gateway was never
+  restarted except to deploy that change, every hourly look at the ring
+  found it at its budget with the newest segment decoding cleanly, and the
+  NVR went away a second time at 10:42Z on the 6th — still not accepting a
+  TCP connection three hours later, while the internet answered. So of the
+  day, about nineteen and a half hours were there to record, and were.
 - **Schedules** have been run across a daylight-saving change, both against
   the IANA database compiled into the tests and against the machine's own
   (`make check-dst`). That found a real bug: the window was worked out by
@@ -145,9 +150,16 @@ Segments are renamed into place, so a reader never sees half of one.
   2026-12-06, uploaded 38 seconds after it closed, ten minutes that played
   to the end in Firefox — after two playback bugs that window found were
   fixed (`docs/ARCHIVE.md`).
-- **Incident keeps** are tested by unplugging a camera mid-recording. The
-  NVR's real outage above happened before one was configured, so no real
-  camera going dark has produced one yet.
+- **Incident keeps** are tested by unplugging a camera mid-recording, and a
+  real camera going dark produced one on 2026-12-06: the NVR's second
+  outage above. Its video stopped at 10:42:35Z, the probe noticed at
+  10:43:19Z, the keep fired in the same pass, and the clip played to its end
+  in Firefox. It held 19 seconds, though, not the minute the rule asked for:
+  the pre-roll is counted back from when the gateway noticed rather than
+  from the last frame it had, so the time it takes to notice — a probe
+  interval and a DESCRIBE timeout — comes out of the pre-roll, and can take
+  all of it (relaysight-vms-zwwr). The minutes after it comes back are
+  waiting for it to come back.
 - **Plugin-driven keeps** have run against a plugin that always sees a person.
   No real detector has ever driven one.
 - **A filesystem has actually been filled.** `make check-ring-full` mounts an
