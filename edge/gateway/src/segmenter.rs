@@ -366,6 +366,9 @@ fn sps_chroma(sps: &[u8]) -> anyhow::Result<Chroma> {
         bit_depth_chroma_minus8: 0,
     };
     let profile_idc = *sps.get(1).ok_or_else(|| anyhow!("SPS truncated"))?;
+    // The list in the spec's own order (7.3.2.1.1), the same as GStreamer's
+    // gsth264parser.c. There is no 136 or 137. FFmpeg also accepts 144, the
+    // High 4:4:4 profile withdrawn in 2007, and omits 134, 135 and 139.
     if !matches!(
         profile_idc,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135

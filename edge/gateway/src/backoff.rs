@@ -95,7 +95,7 @@ impl Backoff {
 
 /// `base * 2^(failures - 1)`, capped. Saturating rather than wrapping: a camera
 /// down for a week should not have its delay overflow back to nothing.
-fn delay_for(base: Duration, cap: Duration, failures: u32) -> Duration {
+pub(crate) fn delay_for(base: Duration, cap: Duration, failures: u32) -> Duration {
     if failures == 0 {
         return Duration::ZERO;
     }

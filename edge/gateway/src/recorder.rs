@@ -15,10 +15,44 @@ use tracing::{info, warn};
 
 use crate::{CameraSource, Config, frames::FrameSource, ringbuffer::Ring};
 
-/// How long to wait before opening a source again after it ended or failed.
+/// The first wait before opening a source again after it ended or failed.
 /// Long enough not to hammer a camera that is rebooting, short enough that a
-/// blink costs a few seconds of ring rather than minutes.
+/// blink costs a few seconds of ring rather than minutes. Each failure after
+/// that doubles it, up to the probe's own ceiling (`backoff::DEFAULT_CAP`).
 const REOPEN_DELAY: Duration = Duration::from_secs(5);
+
+/// When to try a source again, and whether that is worth a line in the
+/// journal. A camera gone for hours used to be dialled every thirteen seconds
+/// and logged every time, on a device that has no headroom to spare.
+#[derive(Default)]
+struct Reopen {
+    /// Failures since the source last opened.
+    failures: u32,
+    /// The last one logged, so a repeat stays quiet and a change does not.
+    last_error: Option<String>,
+}
+
+impl Reopen {
+    /// The source did not open, or ended. How long to wait, and whether to log
+    /// it: the first failure and any failure that differs from the last.
+    fn failed(&mut self, error: &str) -> (Duration, bool) {
+        self.failures = self.failures.saturating_add(1);
+        let news = self.last_error.as_deref() != Some(error);
+        if news {
+            self.last_error = Some(error.to_owned());
+        }
+        let wait =
+            crate::backoff::delay_for(REOPEN_DELAY, crate::backoff::DEFAULT_CAP, self.failures);
+        (wait, news)
+    }
+
+    /// The source opened. How many failures it took, when there were any.
+    fn opened(&mut self) -> Option<u32> {
+        self.last_error = None;
+        let failures = std::mem::take(&mut self.failures);
+        (failures > 0).then_some(failures)
+    }
+}
 
 struct Running {
     /// What the task was started for. A source whose address or credentials
@@ -111,10 +145,15 @@ impl Recorders {
         let task_source = source.clone();
         let task_camera = camera_id.clone();
         let handle = tokio::spawn(async move {
+            let mut reopen = Reopen::default();
             loop {
-                match open(&task_source, &ingest, &feeds).await {
+                let wait = match open(&task_source, &ingest, &feeds).await {
                     Ok(mut frames) => {
-                        if let Err(error) = ring.record(frames.as_mut(), &waiting).await {
+                        if let Some(attempts) = reopen.opened() {
+                            info!(camera_id = %task_camera, attempts, "recording again");
+                        }
+                        let ended = ring.record(frames.as_mut(), &waiting).await;
+                        if let Err(error) = &ended {
                             warn!(camera_id = %task_camera, %error, "continuous recording ended");
                         }
                         // How much video this camera can still be asked for,
@@ -127,16 +166,33 @@ impl Recorders {
                                 "the ring holds this much"
                             );
                         }
+                        // Already logged above; this only starts the count, so
+                        // a camera that ended and will not answer backs off.
+                        let why = match ended {
+                            Ok(()) => "the source ended".to_owned(),
+                            Err(error) => error.to_string(),
+                        };
+                        reopen.failed(&why).0
                     }
                     Err(error) => {
-                        warn!(camera_id = %task_camera, %error, "could not open a source to record");
+                        let (wait, news) = reopen.failed(&error.to_string());
+                        if news {
+                            warn!(
+                                camera_id = %task_camera,
+                                %error,
+                                retrying_in_seconds = wait.as_secs(),
+                                "could not open a source to record; \
+                                 retrying with a longer wait each time, quietly until it changes"
+                            );
+                        }
+                        wait
                     }
-                }
+                };
                 // Either the source ended or it never opened. Wait, unless we
                 // are being stopped, in which case leave now.
                 tokio::select! {
                     _ = waiting.notified() => break,
-                    _ = tokio::time::sleep(REOPEN_DELAY) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
         });
@@ -312,6 +368,43 @@ mod tests {
         assert_ne!(first, second, "the old task was dialling the old address");
         assert_eq!(recorders.recording(), 1);
         recorders.stop_all();
+    }
+
+    #[test]
+    fn a_camera_that_keeps_failing_is_dialled_less_and_less_often() {
+        // A soak on 2026-12-05 had an NVR drop off the network for hours, and
+        // the recorder dialled it every thirteen seconds the whole time.
+        let mut reopen = Reopen::default();
+        let waits: Vec<u64> = (0..9)
+            .map(|_| reopen.failed("RTSP DESCRIBE timeout").0.as_secs())
+            .collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    #[test]
+    fn an_outage_is_logged_when_it_starts_and_when_it_ends() {
+        let mut reopen = Reopen::default();
+        assert!(
+            reopen.failed("RTSP DESCRIBE timeout").1,
+            "the first failure"
+        );
+        assert!(!reopen.failed("RTSP DESCRIBE timeout").1, "the same again");
+        assert!(
+            reopen.failed("connection refused").1,
+            "a different failure is news"
+        );
+        assert_eq!(reopen.opened(), Some(3), "how long it was gone");
+        assert_eq!(reopen.opened(), None, "an open after an open is not news");
+    }
+
+    #[test]
+    fn a_camera_that_answers_starts_again_from_the_shortest_wait() {
+        let mut reopen = Reopen::default();
+        for _ in 0..6 {
+            reopen.failed("RTSP DESCRIBE timeout");
+        }
+        reopen.opened();
+        assert_eq!(reopen.failed("receive RTSP media").0, REOPEN_DELAY);
     }
 
     #[tokio::test]
