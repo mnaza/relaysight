@@ -29,11 +29,18 @@ The gateway starts on an H.264 random-access frame, creates one initialization s
 
 ## Playback
 
-`GET /api/v1/recordings/:recording_id/playback` resolves each stored object through the configured storage plugin and returns short-lived signed GET URLs plus the RFC 6381 codec string. The dashboard uses MediaSource Extensions and appends the init segment followed by media segments in sequence.
+`GET /api/v1/recordings/:recording_id/playback` resolves each stored object through the configured storage plugin and returns short-lived signed GET URLs plus the RFC 6381 codec string. The dashboard uses MediaSource Extensions: it appends the init segment, starts playing after the first media segment, and appends the rest behind playback.
+
+Two things about that are not obvious, and both were bugs until 2026-12-06:
+
+- **A clip cut from a gateway's ring does not start at zero.** Its segments keep the decode times of the recording session they came from, so a schedule keep's first frame was at 572.29 seconds. The player seeks to the start of what it buffered before it plays; it used to press play at zero and wait there for ever. Recordings made on request do start at zero, which is why nothing had shown it.
+- **A long recording does not fit in the browser.** Ten minutes at 3 Mbit/s is 244 MB, and Firefox refused the 81st of 126 segments with `QuotaExceededError`. The player used to append everything before playing, so anything over about six and a half minutes failed with an error. When the buffer is full it now drops what has been watched (keeping ten seconds to step back into) or waits for playback to move on. Firefox evicts played data itself once playback has moved, so the waiting is what matters there.
 
 For browser playback, the storage origin must allow CORS for `GET` / `HEAD`. The included MinIO dev profile needs no rule for it: MinIO answers cross-origin `GET`s without one. The profile uses Chainguard's MinIO images, because MinIO stopped publishing `minio/minio` and `minio/mc` to Docker Hub in October 2025 and both stopped pulling.
 
 **Met by a real camera on 2026-12-05.** A Dahua NVR's High-profile main stream was recorded through this path into MinIO and played back in Firefox by the same MediaSource sequence the dashboard uses: 1280x720, 100 frames in four seconds, none dropped. Once, out of five recordings, the NVR delivered only key frames for six seconds — six IDR frames and one P frame — while the other camera on it had fallen to 5 fps. Nothing on the gateway's path drops P frames, and a subscriber falling behind would have been logged, so it reads as the device shedding load; it was not seen again in three more.
+
+**A schedule keep on 2026-12-06.** The same NVR, recording continuously into a 512 MiB ring, had a 08:35 to 08:45 window. The gateway cut it out of the ring and uploaded it 38 seconds after the window closed: 126 segments, 607.5 seconds, High 1280x720, 14369 frames that ffmpeg decodes without an error. Firefox played all of it to the end with none dropped — once the two playback bugs above were fixed, because before that it played none of it.
 
 ## API
 
@@ -76,7 +83,7 @@ Production should persist retention policies per organization/site/camera rather
 - Audio is not muxed yet.
 - Streams that change H.264 parameters mid-recording are deliberately rejected; a new init segment/recording boundary is required.
 - Cameras using B-frames need explicit decode/composition timestamp handling before being declared fully supported.
-- This is on-demand short recording, not continuous rolling recording yet.
+- Continuous recording keeps a ring on the gateway and uploads only what a policy asks for (`docs/RECORDING.md`); nothing streams to storage continuously.
 - External object storage must expose suitable browser CORS for direct playback.
 
 These constraints keep the first recording path deterministic while preserving the architecture needed for continuous recording later.

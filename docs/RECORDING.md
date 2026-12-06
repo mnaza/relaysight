@@ -119,6 +119,18 @@ Segments are renamed into place, so a reader never sees half of one.
   recorder's dial. The same day a clip cut from that ring, and a recording
   made on request, went through the storage plugin into MinIO and played
   back in Firefox (`docs/ARCHIVE.md`). No site has run any of it.
+- **Left recording that NVR, from 2026-12-05.** One camera on a continuous
+  policy with a 512 MiB ring, which at its 3 Mbit/s turns over about every
+  24 minutes. The ring reached its budget in 21 minutes and held it — 510 of
+  512 MiB at every hourly check, the oldest dropped, no gap inside what it
+  kept, the newest segment decoding cleanly each time. Half an hour in,
+  the NVR fell off the network for 2h21m (a TCP connect to it timed out
+  while the rest of the internet answered in 20ms), and the recorder picked
+  it up again on its own the moment it answered, with the gateway never
+  restarted. What it did badly in between was dial it every thirteen
+  seconds: 582 identical warnings, at a device with no headroom. It backs
+  off now as the probe does, five seconds doubling to five minutes, and
+  logs an outage once.
 - **Schedules** have been run across a daylight-saving change, both against
   the IANA database compiled into the tests and against the machine's own
   (`make check-dst`). That found a real bug: the window was worked out by
@@ -129,8 +141,13 @@ Segments are renamed into place, so a reader never sees half of one.
   twice makes the night longer, the hour that never happens makes it shorter,
   and a window starting inside the missing hour starts as soon as it can.
   No box has had its clock actually step through a transition while
-  recording.
-- **Incident keeps** are tested by unplugging a camera mid-recording.
+  recording. A real camera has had a window kept: 08:35 to 08:45 on
+  2026-12-06, uploaded 38 seconds after it closed, ten minutes that played
+  to the end in Firefox — after two playback bugs that window found were
+  fixed (`docs/ARCHIVE.md`).
+- **Incident keeps** are tested by unplugging a camera mid-recording. The
+  NVR's real outage above happened before one was configured, so no real
+  camera going dark has produced one yet.
 - **Plugin-driven keeps** have run against a plugin that always sees a person.
   No real detector has ever driven one.
 - **A filesystem has actually been filled.** `make check-ring-full` mounts an
