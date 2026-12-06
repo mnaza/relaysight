@@ -212,6 +212,10 @@ user_pref("media.peerconnection.video.h264_enabled", true);
 // about pixels, not about who holds port 5353.
 user_pref("media.peerconnection.ice.obfuscate_host_addresses", false);
 PY
+# The wall gets a profile of its own, untouched by the pass above: cookies
+# are not kept apart by port, so in the same profile the wall's page opened
+# already signed in, and its driver's own sign-in was never tested.
+cp -r "$profile" "$work/wall-profile"
 timeout 180 firefox --headless --profile "$profile" --no-remote \
     "http://127.0.0.1:$WEB_PORT/" 2>&1 | grep --line-buffered '^CHECKLIVE' | tee "$work/browser.log" || true
 
@@ -233,7 +237,7 @@ else:
     sys.exit(1)
 PY
 
-echo "8/9 opening the real dashboard, and its wall, in the same browser"
+echo "8/9 opening the real dashboard, and its wall, in a browser of its own"
 # The page above stands in for a browser; this is the shipped dashboard —
 # app.html, dashboard-app.js, wall.js and the stylesheet, out of web/ — with
 # one module injected ahead of its own, to log in and to keep hold of the peer
@@ -259,7 +263,7 @@ wait_for "curl -fs -o /dev/null http://127.0.0.1:$WALL_PORT/" || { echo "the das
 # costs its whole timeout however quickly the driver finishes — the lines below
 # arrive about twenty seconds in. Worth shortening by killing the browser on
 # the `done` line, but not at the price of a check that cuts a slow run short.
-timeout 240 firefox --headless --profile "$profile" --no-remote \
+timeout 240 firefox --headless --profile "$work/wall-profile" --no-remote \
     "http://127.0.0.1:$WALL_PORT/" 2>&1 | grep --line-buffered '^CHECKWALL' | tee "$work/wall.log" || true
 
 echo "9/9 what the wall did"

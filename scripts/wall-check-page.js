@@ -3,10 +3,14 @@
 // run's generated password, and this file is served out of a temporary
 // directory — it logs in, so it has no business in web/.
 //
-// It is loaded as a module before dashboard.js, which is the only place two
-// things can happen in time: the session has to exist before requireSession
-// asks for one, and RTCPeerConnection has to be recorded before the wall opens
-// any, because getStats() is the only way to tell pixels from a connection.
+// It is loaded as a module before dashboard.js, so that RTCPeerConnection is
+// recorded before the wall opens any: getStats() is the only way to tell
+// pixels from a connection. It signs in at the dashboard's own login form,
+// as a person does. Signing in by fetch from up here raced the dashboard: a
+// module's top-level await does not hold back the next module, so its
+// session check could be answered 401 first, and the page sat at the form.
+// That stayed hidden while this ran in the profile the first pass had
+// already signed in with — cookies are not kept apart by port.
 //
 // What this can prove and no unit test can: that the grid has real boxes with
 // real sizes, and that a tile ends up with decoded frames in it. jsdom has no
@@ -23,31 +27,30 @@ window.RTCPeerConnection = function Recorded(config) {
   return peer;
 };
 
-async function until(what, seconds = 40) {
+async function until(waitingFor, what, seconds = 40) {
   for (let attempt = 0; attempt < seconds * 10; attempt += 1) {
     const found = what();
     if (found) return found;
     await sleep(100);
   }
-  throw new Error('timed out waiting for the page');
+  throw new Error(`timed out waiting for ${waitingFor}`);
 }
 
-const login = await fetch('/api/v1/auth/login', {
-  method: 'POST', headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ email: 'admin@localhost', password: '@PASSWORD@' }),
-});
-say(`login=${login.status}`);
-
-// Not awaited: dashboard.js is the next module on the page and cannot run
-// until this one finishes.
 (async () => {
   try {
+    const form = await until('the login form', () => document.querySelector('#login-view.open #login-form'));
+    form.elements.email.value = 'admin@localhost';
+    form.elements.password.value = '@PASSWORD@';
+    form.requestSubmit();
+    await until('the session', () => !document.querySelector('#login-view.open'));
+    say('signed-in');
+
     // The link is in the static markup; its handler is not, and arrives when
     // the dashboard has finished its first render. So wait for the fleet to be
     // on the page, and keep pressing until the wall answers.
-    await until(() => document.querySelector('#fleet-body tr'));
+    await until('the fleet', () => document.querySelector('#fleet-body tr'));
     const link = document.querySelector('#wall-link');
-    const tiles = await until(() => {
+    const tiles = await until('the wall', () => {
       link.click();
       const found = document.querySelectorAll('[data-wall-tile]');
       return found.length ? [...found] : null;
