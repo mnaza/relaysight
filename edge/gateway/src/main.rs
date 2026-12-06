@@ -789,7 +789,9 @@ async fn probe_loop(
                 .find(|policy| policy.camera_id == camera.camera_id)
                 .filter(|policy| policy.mode == vms_domain::RecordingMode::Continuous)
             {
-                incidents.observe(&camera.camera_id, &camera.status, &policy.keep, now);
+                incidents.observe(&camera.camera_id, &camera.status, &policy.keep, now, || {
+                    ring_end(&config, &camera.camera_id)
+                });
             }
         }
         watch_with_plugins(
@@ -1116,6 +1118,19 @@ async fn watch_with_plugins(
             }
         }
     }
+}
+
+/// Where a camera's recorded video ends, if it has any. An incident's
+/// pre-roll is counted back from here rather than from when the probe
+/// noticed, which can be most of a minute later.
+fn ring_end(config: &Config, camera_id: &str) -> Option<DateTime<Utc>> {
+    let ring = ringbuffer::Ring::open(
+        &config.recording_dir(),
+        camera_id,
+        config.recording_budget_bytes,
+    )
+    .ok()?;
+    ring.span().ok().flatten().map(|(_, end)| end)
 }
 
 /// Cut one stretch out of a camera's ring, upload it and file it. Failure is
@@ -2114,6 +2129,27 @@ mod tests {
             Duration::from_secs(30),
             Duration::from_secs(300),
         )))
+    }
+
+    /// An incident's pre-roll is anchored where the camera's ring ends, so the
+    /// probe loop has to be able to say where that is.
+    #[test]
+    fn the_ring_says_where_a_cameras_video_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config("http://127.0.0.1:9");
+        config.recording_dir = Some(dir.path().to_path_buf());
+        assert_eq!(ring_end(&config, "cam-1"), None, "nothing recorded yet");
+
+        let start = Utc::now() - chrono::Duration::seconds(30);
+        let ring = dir.path().join("cam-1");
+        for (offset_ms, length_ms) in [(0, 4000), (4000, 3500)] {
+            let at = start.timestamp_millis() + offset_ms;
+            std::fs::write(ring.join(format!("{at}-{length_ms}-a.m4s")), b"").unwrap();
+        }
+        assert_eq!(
+            ring_end(&config, "cam-1").map(|end| end.timestamp_millis()),
+            Some(start.timestamp_millis() + 7500),
+        );
     }
 
     #[tokio::test]

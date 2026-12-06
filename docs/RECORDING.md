@@ -155,10 +155,14 @@ Segments are renamed into place, so a reader never sees half of one.
   outage above. Its video stopped at 10:42:35Z, the probe noticed at
   10:43:19Z, the keep fired in the same pass, and the clip played to its end
   in Firefox. It held 19 seconds, though, not the minute the rule asked for:
-  the pre-roll is counted back from when the gateway noticed rather than
+  the pre-roll was counted back from when the gateway noticed rather than
   from the last frame it had, so the time it takes to notice — a probe
-  interval and a DESCRIBE timeout — comes out of the pre-roll, and can take
-  all of it (relaysight-vms-zwwr). The minutes after it comes back are
+  interval and a DESCRIBE timeout — came out of the pre-roll, and could
+  take all of it. It is counted back from where the camera's ring ends now,
+  as long as that is within five minutes of noticing; a ring whose newest
+  video is older was not recording when the camera went quiet, and the
+  keep falls back to the moment it was noticed. That is tested, and has not
+  yet met a second real outage. The minutes after it comes back are
   waiting for it to come back.
 - **Plugin-driven keeps** have run against a plugin that always sees a person.
   No real detector has ever driven one.
