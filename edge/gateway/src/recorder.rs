@@ -21,6 +21,9 @@ use crate::{CameraSource, Config, frames::FrameSource, ringbuffer::Ring};
 /// that doubles it, up to the probe's own ceiling (`backoff::DEFAULT_CAP`).
 const REOPEN_DELAY: Duration = Duration::from_secs(5);
 
+/// How long a source has to stay open to count as having answered.
+const STEADY: Duration = Duration::from_secs(30);
+
 /// When to try a source again, and whether that is worth a line in the
 /// journal. A camera gone for hours used to be dialled every thirteen seconds
 /// and logged every time, on a device that has no headroom to spare.
@@ -30,6 +33,9 @@ struct Reopen {
     failures: u32,
     /// The last one logged, so a repeat stays quiet and a change does not.
     last_error: Option<String>,
+    /// Whether opening again after these failures has been logged already. A
+    /// camera that answers and hangs up straight away opens every time.
+    announced: bool,
 }
 
 impl Reopen {
@@ -46,11 +52,30 @@ impl Reopen {
         (wait, news)
     }
 
+    /// A source that opened has ended, after `lasted`. How long to wait before
+    /// opening it again, and whether that is news.
+    ///
+    /// Only a session that stayed up for `STEADY` starts the count again. One
+    /// that ended as soon as it opened is a failure like any other: a camera
+    /// that accepts the dial and hangs up at once would otherwise be dialled
+    /// every five seconds for as long as it kept doing it.
+    fn ended(&mut self, lasted: Duration, error: &str) -> (Duration, bool) {
+        if lasted >= STEADY {
+            *self = Self::default();
+        }
+        self.failed(error)
+    }
+
     /// The source opened. How many failures it took, when there were any.
+    /// Said once per run of failures: the count carries on until the session
+    /// has lasted, so a camera that keeps hanging up is not announced as back
+    /// every time it answers.
     fn opened(&mut self) -> Option<u32> {
-        self.last_error = None;
-        let failures = std::mem::take(&mut self.failures);
-        (failures > 0).then_some(failures)
+        if self.failures == 0 || self.announced {
+            return None;
+        }
+        self.announced = true;
+        Some(self.failures)
     }
 }
 
@@ -149,13 +174,11 @@ impl Recorders {
             loop {
                 let wait = match open(&task_source, &ingest, &feeds).await {
                     Ok(mut frames) => {
+                        let opened_at = tokio::time::Instant::now();
                         if let Some(attempts) = reopen.opened() {
                             info!(camera_id = %task_camera, attempts, "recording again");
                         }
                         let ended = ring.record(frames.as_mut(), &waiting).await;
-                        if let Err(error) = &ended {
-                            warn!(camera_id = %task_camera, %error, "continuous recording ended");
-                        }
                         // How much video this camera can still be asked for,
                         // which is the number an operator wants in the journal
                         // when a clip comes back shorter than they expected.
@@ -166,13 +189,22 @@ impl Recorders {
                                 "the ring holds this much"
                             );
                         }
-                        // Already logged above; this only starts the count, so
-                        // a camera that ended and will not answer backs off.
-                        let why = match ended {
+                        // A camera that ended and will not answer backs off, and
+                        // so does one that answers and hangs up straight away.
+                        let why = match &ended {
                             Ok(()) => "the source ended".to_owned(),
                             Err(error) => error.to_string(),
                         };
-                        reopen.failed(&why).0
+                        let (wait, news) = reopen.ended(opened_at.elapsed(), &why);
+                        if let (Err(error), true) = (&ended, news) {
+                            warn!(
+                                camera_id = %task_camera,
+                                %error,
+                                retrying_in_seconds = wait.as_secs(),
+                                "continuous recording ended"
+                            );
+                        }
+                        wait
                     }
                     Err(error) => {
                         let (wait, news) = reopen.failed(&error.to_string());
@@ -404,7 +436,55 @@ mod tests {
             reopen.failed("RTSP DESCRIBE timeout");
         }
         reopen.opened();
-        assert_eq!(reopen.failed("receive RTSP media").0, REOPEN_DELAY);
+        assert_eq!(reopen.ended(STEADY, "receive RTSP media").0, REOPEN_DELAY);
+    }
+
+    #[test]
+    fn a_camera_that_hangs_up_as_soon_as_it_answers_is_dialled_less_and_less_often() {
+        // A camera that accepts the dial and ends the stream at once used to
+        // count as one that answered, so the wait went back to five seconds
+        // every time and the backoff never began.
+        let mut reopen = Reopen::default();
+        let waits: Vec<u64> = (0..9)
+            .map(|_| {
+                reopen.opened();
+                reopen
+                    .ended(Duration::from_millis(200), "the source ended")
+                    .0
+                    .as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    #[test]
+    fn a_camera_that_keeps_hanging_up_is_logged_once() {
+        let mut reopen = Reopen::default();
+        reopen.failed("RTSP DESCRIBE timeout");
+        assert_eq!(reopen.opened(), Some(1), "it answered");
+        assert!(
+            reopen
+                .ended(Duration::from_millis(200), "the source ended")
+                .1
+        );
+        assert_eq!(reopen.opened(), None, "answering again is not news");
+        assert!(
+            !reopen
+                .ended(Duration::from_millis(200), "the source ended")
+                .1,
+            "nor is hanging up again"
+        );
+    }
+
+    #[test]
+    fn a_session_that_lasted_starts_the_count_again() {
+        let mut reopen = Reopen::default();
+        for _ in 0..6 {
+            reopen.opened();
+            reopen.ended(Duration::from_millis(200), "the source ended");
+        }
+        reopen.opened();
+        assert_eq!(reopen.ended(STEADY, "the source ended").0, REOPEN_DELAY);
     }
 
     #[tokio::test]

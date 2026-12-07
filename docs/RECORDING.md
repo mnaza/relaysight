@@ -130,7 +130,11 @@ Segments are renamed into place, so a reader never sees half of one.
   restarted. What it did badly in between was dial it every thirteen
   seconds: 582 identical warnings, at a device with no headroom. It backs
   off now as the probe does, five seconds doubling to five minutes, and
-  logs an outage once. Over the first 24 hours the gateway was never
+  logs an outage once. A camera that accepts the dial and then ends the
+  stream at once backs off the same way: it used to count as having
+  answered, which put the wait back to five seconds every time. Only a
+  session that stays up for thirty seconds starts the count again. That
+  one is tested, and has not been seen on this NVR. Over the first 24 hours the gateway was never
   restarted except to deploy that change, every hourly look at the ring
   found it at its budget with the newest segment decoding cleanly, and the
   NVR went away a second time at 10:42Z on the 6th — still not accepting a
@@ -148,8 +152,11 @@ Segments are renamed into place, so a reader never sees half of one.
   ends the segment and starts a new timeline placed after the old one, and
   a segment closes on the next keyframe past 32 MiB whatever the clock
   says. Tested with a clock that goes back three hours and one that never
-  moves; not yet met again on the NVR, whose clock did it once in two
-  days.
+  moves. When the NVR next came back, at 14:57Z the same day after seven
+  and a half hours away, the ring went straight back to segments of 4.8
+  seconds and about 2 MB, filled its 512 MiB in twenty minutes and held
+  it, and the three-hour file was pruned like any other. The clock did not
+  go back that time, so the jump itself has still only met the tests.
 - **Schedules** have been run across a daylight-saving change, both against
   the IANA database compiled into the tests and against the machine's own
   (`make check-dst`). That found a real bug: the window was worked out by
@@ -183,7 +190,11 @@ Segments are renamed into place, so a reader never sees half of one.
   17:49:26Z, and a minute counted from the probe held nothing. The minute
   after now starts where the ring's video resumes, and is handed over as
   it stands if the recorder has not resumed ten minutes after it would
-  have ended. Tested; not yet met on the NVR.
+  have ended. It met the NVR at 14:57Z on the 7th, in the first order
+  again: the recorder redialled at 14:57:22Z, the probe saw the camera
+  answer fourteen seconds later, and the minute kept ran from 14:57:42Z to
+  14:58:44Z — a full minute of video, starting from the probe's pass
+  rather than from the first frame back, which is the rule.
 - **Plugin-driven keeps** have run against a plugin that always sees a person.
   No real detector has ever driven one.
 - **A filesystem has actually been filled.** `make check-ring-full` mounts an
