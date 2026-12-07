@@ -176,8 +176,14 @@ Segments are renamed into place, so a reader never sees half of one.
   as long as that is within five minutes of noticing; a ring whose newest
   video is older was not recording when the camera went quiet, and the
   keep falls back to the moment it was noticed. That is tested, and has not
-  yet met a second real outage. The minutes after it comes back are
-  waiting for it to come back.
+  yet met a second real outage. The minute after it came back was kept
+  at 13:20Z, the recorder having redialled a minute before the probe
+  noticed. The next comeback found the other order: the probe saw the
+  camera answer at 17:45:52Z, the recorder was between dials until
+  17:49:26Z, and a minute counted from the probe held nothing. The minute
+  after now starts where the ring's video resumes, and is handed over as
+  it stands if the recorder has not resumed ten minutes after it would
+  have ended. Tested; not yet met on the NVR.
 - **Plugin-driven keeps** have run against a plugin that always sees a person.
   No real detector has ever driven one.
 - **A filesystem has actually been filled.** `make check-ring-full` mounts an

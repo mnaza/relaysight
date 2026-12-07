@@ -810,7 +810,9 @@ async fn probe_loop(
             .collect();
         incidents.forget_missing(&present);
         pacing.forget_missing(&present);
-        for (camera_id, keep) in incidents.due(now) {
+        for (camera_id, keep) in incidents.due(now, |camera_id, since| {
+            video_since(&config, camera_id, since)
+        }) {
             if let Some(policy) = policies.iter().find(|policy| policy.camera_id == camera_id) {
                 keep_window(&config, &client, policy, keep.from, keep.to, "incident").await;
             }
@@ -1131,6 +1133,22 @@ fn ring_end(config: &Config, camera_id: &str) -> Option<DateTime<Utc>> {
     )
     .ok()?;
     ring.span().ok().flatten().map(|(_, end)| end)
+}
+
+/// Where a camera's first video that ends after `since` starts: where its
+/// recorder resumed, if that was after `since`.
+fn video_since(config: &Config, camera_id: &str, since: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let ring = ringbuffer::Ring::open(
+        &config.recording_dir(),
+        camera_id,
+        config.recording_budget_bytes,
+    )
+    .ok()?;
+    ring.segments()
+        .ok()?
+        .into_iter()
+        .find(|segment| segment.end() > since)
+        .map(|segment| segment.start)
 }
 
 /// Cut one stretch out of a camera's ring, upload it and file it. Failure is
@@ -2152,6 +2170,28 @@ mod tests {
         );
     }
 
+    /// The minutes after a camera came back start where its recorder resumed,
+    /// so the probe loop has to be able to find that in the ring.
+    #[test]
+    fn the_ring_says_where_video_resumed_after_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config("http://127.0.0.1:9");
+        config.recording_dir = Some(dir.path().to_path_buf());
+        let back = Utc::now() - chrono::Duration::seconds(600);
+        assert_eq!(video_since(&config, "cam-1", back), None);
+
+        let ring = dir.path().join("cam-1");
+        // Before the outage, then the recorder back three minutes late.
+        for (offset_s, length_ms) in [(-300, 4000), (180, 4000), (184, 4000)] {
+            let at = back.timestamp_millis() + offset_s * 1000;
+            std::fs::write(ring.join(format!("{at}-{length_ms}-a.m4s")), b"").unwrap();
+        }
+        assert_eq!(
+            video_since(&config, "cam-1", back).map(|start| start.timestamp_millis()),
+            Some(back.timestamp_millis() + 180_000),
+        );
+    }
+
     #[tokio::test]
     async fn a_held_off_probe_is_not_counted_as_a_reconnect() {
         let cfg = config("http://127.0.0.1:9");
@@ -2720,7 +2760,7 @@ mod tests {
         )
         .await;
 
-        let due = incidents.due(now);
+        let due = incidents.due(now, |_, _| None);
         assert_eq!(due.len(), 1, "the plugin was sure and nothing was kept");
         assert_eq!(due[0].0, "cam-1");
         assert_eq!(due[0].1.from, now - chrono::Duration::seconds(20));
@@ -2794,7 +2834,7 @@ mod tests {
             now,
         )
         .await;
-        assert!(incidents.due(now).is_empty());
+        assert!(incidents.due(now, |_, _| None).is_empty());
         assert_eq!(plane.seen.read().await.analyses, 0);
     }
 
