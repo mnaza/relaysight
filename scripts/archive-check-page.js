@@ -37,6 +37,39 @@ async function until(waitingFor, what, seconds = 40) {
   throw new Error(`timed out waiting for ${waitingFor}`);
 }
 
+// Where a box of this type starts in `bytes`, its header included, looking
+// only between `from` and `to`; the boxes on the way down are named. Only
+// 32-bit box sizes, which is all the gateway writes: not a general parser.
+function box(bytes, path, from = 0, to = bytes.length) {
+  const [type, ...rest] = path;
+  for (let at = from; at + 8 <= to;) {
+    const size = new DataView(bytes.buffer, bytes.byteOffset + at).getUint32(0);
+    const name = String.fromCharCode(...bytes.subarray(at + 4, at + 8));
+    if (size < 8) return null;
+    if (name === type) return rest.length ? box(bytes, rest, at + 8, at + size) : at;
+    at += size;
+  }
+  return null;
+}
+
+// The decode time the clip's own first segment carries, in seconds: the
+// recording session's clock, which is what the player has to cope with.
+async function sourceStart(recordingId) {
+  const manifest = await (await fetch(`/api/v1/recordings/${recordingId}/playback`)).json();
+  const get = async (url, headers) => new Uint8Array(await (await fetch(url, { headers })).arrayBuffer());
+  const init = await get(manifest.init_url, manifest.init_headers);
+  const media = await get(manifest.segments[0].url, manifest.segments[0].headers);
+  const mdhd = box(init, ['moov', 'trak', 'mdia', 'mdhd']);
+  if (mdhd === null) throw new Error('no moov/trak/mdia/mdhd in the init segment');
+  const mdhdView = new DataView(init.buffer, init.byteOffset + mdhd);
+  const timescale = mdhdView.getUint32(mdhdView.getUint8(8) === 1 ? 28 : 20);
+  const tfdt = box(media, ['moof', 'traf', 'tfdt']);
+  if (tfdt === null) throw new Error('no moof/traf/tfdt in the first media segment');
+  const tfdtView = new DataView(media.buffer, media.byteOffset + tfdt);
+  const decode = tfdtView.getUint8(8) === 1 ? Number(tfdtView.getBigUint64(12)) : tfdtView.getUint32(12);
+  return decode / timescale;
+}
+
 const ranges = buffered => Array.from({ length: buffered.length },
   (_, i) => `${buffered.start(i).toFixed(2)}-${buffered.end(i).toFixed(2)}`).join(',') || '-';
 
@@ -57,6 +90,7 @@ const ranges = buffered => Array.from({ length: buffered.length },
     const clip = recordings[0];
     const seconds = (clip?.segments || []).reduce((sum, s) => sum + s.duration_ms, 0) / 1000;
     say(`recordings=${recordings.length} clip_seconds=${seconds.toFixed(2)} segments=${clip?.segments?.length || 0}`);
+    if (clip) say(`source_start=${(await sourceStart(clip.recording_id)).toFixed(2)}`);
 
     // The fleet row's handler arrives with the dashboard's first render, so
     // keep opening the site until its cameras' recordings are listed.

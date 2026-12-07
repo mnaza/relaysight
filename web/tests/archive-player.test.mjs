@@ -73,7 +73,8 @@ function stubFetch() {
 }
 
 /// Enough of Media Source Extensions for the player to run. Every media
-/// segment is five seconds from `start`; a browser holds at most `quota` of
+/// segment is five seconds from `start` — or from zero, in 'sequence' mode,
+/// where a browser lays segments end to end whatever their decode times say; a browser holds at most `quota` of
 /// them, refusing more the way a real one does, until some are removed.
 /// Playing moves the clock forward through what is buffered, unless the
 /// viewer has paused. Attaching a new MediaSource detaches the old one, whose
@@ -81,11 +82,17 @@ function stubFetch() {
 function stubMediaSource(window, start, quota) {
   const seen = { currentTime: 0, playedFrom: null, appended: 0, ended: false,
     paused: false, sources: 0 };
-  let removed = 0, initDone = false;
+  let removed = 0, initDone = false, sequence = false;
   const video = window.document.querySelector('#archive-player');
-  const end = () => start + 5 * seen.appended;
+  const origin = () => (sequence ? 0 : start);
+  const end = () => origin() + 5 * seen.appended;
   class FakeSourceBuffer extends window.EventTarget {
-    constructor() { super(); this.source = seen.sources; }
+    constructor() { super(); this.source = seen.sources; this.modeSet = 'segments'; }
+    get mode() { return this.modeSet; }
+    set mode(value) {
+      if (initDone) throw new window.DOMException('mode set after appending', 'InvalidStateError');
+      this.modeSet = value; sequence = value === 'sequence';
+    }
     appendBuffer() {
       if (this.source !== seen.sources) {
         throw new window.DOMException('The MediaSource is closed.', 'InvalidStateError');
@@ -97,7 +104,7 @@ function stubMediaSource(window, start, quota) {
       setTimeout(() => this.dispatchEvent(new window.Event('updateend')));
     }
     remove(from, to) {
-      removed = Math.max(removed, Math.min(seen.appended, Math.floor((to - start) / 5)));
+      removed = Math.max(removed, Math.min(seen.appended, Math.floor((to - origin()) / 5)));
       setTimeout(() => this.dispatchEvent(new window.Event('updateend')));
     }
   }
@@ -105,6 +112,7 @@ function stubMediaSource(window, start, quota) {
     static isTypeSupported() { return true; }
     constructor() { super(); this.readyState = 'open';
       seen.sources += 1; seen.appended = 0; seen.ended = false; removed = 0; initDone = false;
+      sequence = false;
       setTimeout(() => this.dispatchEvent(new window.Event('sourceopen'))); }
     addSourceBuffer() { return new FakeSourceBuffer(); }
     endOfStream() { this.readyState = 'ended'; seen.ended = true; }
@@ -117,7 +125,7 @@ function stubMediaSource(window, start, quota) {
 
   Object.defineProperty(video, 'buffered', { get: () => ({
     length: seen.appended > removed ? 1 : 0,
-    start: () => start + 5 * removed, end: () => end() }) });
+    start: () => origin() + 5 * removed, end: () => end() }) });
   Object.defineProperty(video, 'currentTime', {
     get: () => seen.currentTime, set: value => { seen.currentTime = value; } });
   video.play = async () => {
@@ -168,9 +176,13 @@ async function playTheRecording(start, options) {
   return untilEnded(seen);
 }
 
-test('a clip whose video starts minutes in is played from where it starts', async () => {
+test('a clip whose video starts minutes in plays on a clock that starts at zero', async () => {
+  // Its decode times are the recording session's: 572.29s in, on a real
+  // NVR's schedule keep. A viewer's clock reading 9:32 on a ten-second clip
+  // is nonsense, and pressing play at zero used to wait there for ever.
   const seen = await playTheRecording(572.29);
-  assert.equal(seen.playedFrom, 572.29, 'play was pressed where there is no video');
+  assert.equal(seen.playedFrom, 0);
+  assert.ok(seen.ended);
 });
 
 test('a recording that starts at zero is played from zero', async () => {
@@ -182,7 +194,7 @@ test('a recording larger than the browser will hold plays to its end', async () 
   // Ten minutes from a real NVR was 126 segments, and Firefox refused the
   // 81st: the player gave up before showing a frame.
   const seen = await playTheRecording(572.29, { segments: 12, quota: 4 });
-  assert.equal(seen.playedFrom, 572.29, 'it starts where the video starts');
+  assert.equal(seen.playedFrom, 0, 'it starts where the video starts');
   assert.equal(seen.appended, 12, 'every segment reached the browser');
   assert.ok(seen.ended, 'the stream was ended, so the player knows where it stops');
   assert.equal(document.querySelector('#archive-player-status').hidden, true,

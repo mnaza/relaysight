@@ -310,7 +310,7 @@ def last(pattern, cast=float):
 
 clip = last(r"clip_seconds=([\d.]+)")
 started = last(r"playing at=([\d.]+)")
-first_buffered = last(r"playing at=[\d.]+ buffered=([\d.]+)-")
+source_start = last(r"source_start=([\d.]+)")
 ended = last(r"result ended=(\w+)", str) == "true"
 at = last(r"result ended=\w+ at=([\d.]+)")
 duration = last(r"duration=([\d.]+|NaN|Infinity)", str)
@@ -322,13 +322,16 @@ errors = [a or b or c for a, b, c in re.findall(r"error=(.*)|ERROR (.*)|page-(?:
 problems = []
 if not clip:
     problems.append("the dashboard listed no recording to play")
+if source_start is None or source_start < 5:
+    problems.append(f"the clip's own decode times start at {source_start}s: it was meant to start "
+                    "well past zero, and a clip that does not is not the case this check is for")
 if started is None:
     problems.append("playback never started")
-elif first_buffered is not None and abs(started - first_buffered) > 0.5:
-    problems.append(f"play was pressed at {started:.2f}s, but the video starts at {first_buffered:.2f}s")
-elif started < 5:
-    problems.append(f"the clip starts at {started:.2f}s: it was meant to start well past zero, "
-                    "and a clip that does not is not the case this check is for")
+elif started > 0.5:
+    problems.append(f"the viewer's clock started at {started:.2f}s, not at zero: "
+                    "the clip's decode times came through to the player's timeline")
+if clip and at is not None and abs(at - clip) > 1:
+    problems.append(f"the clock ended at {at:.2f}s on a {clip:.1f}s clip")
 if refusals < 1:
     problems.append("Firefox never refused an append: the lowered buffer did not bite, "
                     "so the check no longer covers a recording larger than the buffer")
@@ -346,6 +349,7 @@ if problems:
     for problem in problems:
         print(f"FAIL {problem}", file=sys.stderr)
     sys.exit(1)
-print(f"\na {clip:.1f}s ring clip played in Firefox from {started:.2f}s to its end at {at}s: "
+print(f"\na {clip:.1f}s ring clip whose own clock starts at {source_start:.2f}s played in Firefox "
+      f"from {started:.2f}s to its end at {at}s: "
       f"{frames} frames, {refusals} appends refused for room and waited out")
 PY

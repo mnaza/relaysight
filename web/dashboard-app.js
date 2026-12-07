@@ -721,6 +721,13 @@ export async function startDashboard({ brand, locale, dict }) {
         mediaSource.addEventListener('error', reject, {once:true});
       });
       const sourceBuffer = mediaSource.addSourceBuffer(manifest.mime_type);
+      // A clip cut from a gateway's ring keeps the decode times of the
+      // session it was recorded in, so its video can start minutes in, and
+      // the viewer's clock would read 9:32 on a ten-second clip. In
+      // 'sequence' mode the browser lays the segments end to end from zero,
+      // whatever their times say — and a gap inside a clip no longer stalls
+      // playback at its edge.
+      sourceBuffer.mode = 'sequence';
       await appendBuffer(sourceBuffer, await fetchMediaBytes(manifest.init_url, manifest.init_headers));
       // Play as soon as there is something to play, and keep appending behind
       // it: ten minutes at 3 Mbit/s is more than a browser will buffer at once
@@ -729,9 +736,9 @@ export async function startDashboard({ brand, locale, dict }) {
       const start = () => {
         if (started) return;
         started = true;
-        // A clip cut from a gateway's ring keeps the decode times of the
-        // session it was recorded in, so its video can start minutes in.
-        // Playing from zero would wait there for video that never comes.
+        // Where the video starts, which is zero in 'sequence' mode; kept so a
+        // browser that lays the first segment down elsewhere is not left
+        // waiting at zero for video that never comes.
         if (video.buffered.length) video.currentTime = video.buffered.start(0);
         status.hidden = true;
         video.hidden = false;
