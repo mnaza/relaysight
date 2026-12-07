@@ -66,6 +66,9 @@ pub(crate) async fn record_from(
         match segmenter.push(&frame, source.parameters().as_ref())? {
             Pushed::Segment(segment) => closed.push(segment),
             Pushed::Nothing => {}
+            // A recording is one timeline. What came before the jump is
+            // kept; what comes after it is not this recording.
+            Pushed::ClockJumped => break,
             Pushed::ParametersChanged => {
                 return Err(anyhow!(
                     "camera changed H264 parameters during recording; start a new recording"
@@ -179,6 +182,38 @@ mod tests {
         );
         assert_eq!(recording.segments[0].start_offset_ms, 0);
         assert!(recording.segments.iter().all(|s| !s.bytes.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_recording_ends_where_the_cameras_clock_went_back() {
+        // One recording is one timeline. Before, a clock that went back held
+        // the last segment open and the recording ran on to its deadline.
+        let frames = (0..60).map(|i| Frame {
+            data: bytes::Bytes::from(vec![0, 0, 0, 1, 0x65, i as u8]),
+            timestamp: i * 3_000 - if i >= 10 { 3 * 3600 * 90_000 } else { 0 },
+            clock_rate: 90_000,
+            keyframe: i % 3 == 0,
+            new_parameters: i == 0,
+        });
+        let mut source = ScriptedSource {
+            frames: frames.collect(),
+            parameters: Some(VideoParameters {
+                rfc6381_codec: "avc1.42e01e".into(),
+                pixel_dimensions: (1280, 720),
+                extra_data: AVCC.to_vec(),
+                frame_rate: Some((1, 30)),
+            }),
+        };
+        let recording = record_from(
+            &mut source,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        )
+        .await
+        .expect("what came before the jump is a recording");
+        let covered: u64 = recording.segments.iter().map(|s| s.duration_ms).sum();
+        assert!(covered <= 400, "{covered} ms recorded past ten frames");
+        assert!(!source.frames.is_empty(), "it stopped at the jump");
     }
 
     // ---- end to end, against the fake camera in `fake_camera.rs` ----

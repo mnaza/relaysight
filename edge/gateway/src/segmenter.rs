@@ -50,6 +50,10 @@ pub(crate) struct Chroma {
     pub bit_depth_chroma_minus8: u8,
 }
 
+/// The most a segment may hold before the next keyframe closes it, whatever
+/// the timestamps say. Four seconds of a 20 Mbit/s stream is 10 MB.
+pub(crate) const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
+
 /// One media segment, and where it sits in the stream it came from.
 #[derive(Debug, Clone)]
 pub(crate) struct ClosedSegment {
@@ -70,6 +74,10 @@ pub(crate) enum Pushed {
     /// The stream changed shape. The frame was **not** taken: flush, start a
     /// new segmenter, and offer it again.
     ParametersChanged,
+    /// The source's clock went backwards. The frame was **not** taken: what
+    /// is held belongs to one timeline and this frame to another, so flush,
+    /// start a new segmenter and a new timeline, and offer it again.
+    ClockJumped,
 }
 
 pub(crate) struct Segmenter {
@@ -83,6 +91,7 @@ pub(crate) struct Segmenter {
     /// A frame duration to fall back on when the clock does not advance.
     fallback_duration: Option<u32>,
     pending: Vec<EncodedFrame>,
+    pending_bytes: usize,
     sequence: u32,
 }
 
@@ -98,6 +107,7 @@ impl Segmenter {
             sample_entry: None,
             fallback_duration: None,
             pending: Vec::new(),
+            pending_bytes: 0,
             sequence: 0,
         })
     }
@@ -175,11 +185,24 @@ impl Segmenter {
             Some(_) => {}
         }
 
+        // A clock that goes back more than a second is not B-frames: it is a
+        // new timeline, and a segment closes only once the clock is four
+        // seconds past its first frame, which a clock that went back hours
+        // would not be for hours.
+        if let (Some(last), Some(rate)) = (self.pending.last(), self.clock_rate)
+            && last.timestamp.saturating_sub(frame.timestamp) > i64::from(rate.get())
+        {
+            return Ok(Pushed::ClockJumped);
+        }
+
         // A keyframe at or after the target closes the segment before it, and
-        // starts the next one.
+        // starts the next one. So does one after a segment has got too big,
+        // whatever the clock says, because a clock that stands still would
+        // otherwise hold it open for as long as it stood.
         let closes = frame.keyframe
             && self.pending.first().is_some_and(|first| {
                 frame.timestamp.saturating_sub(first.timestamp) >= self.target_ticks
+                    || self.pending_bytes >= MAX_SEGMENT_BYTES
             });
         let closed = if closes {
             Some(self.close(Some(frame.timestamp))?)
@@ -187,6 +210,7 @@ impl Segmenter {
             None
         };
 
+        self.pending_bytes += frame.data.len();
         self.pending.push(EncodedFrame {
             timestamp: frame.timestamp,
             data: frame.data.to_vec(),
@@ -219,6 +243,7 @@ impl Segmenter {
             .clone()
             .ok_or_else(|| anyhow!("missing H264 parameters"))?;
         let frames = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
         let start_timestamp = frames
             .first()
             .map(|frame| frame.timestamp)
@@ -510,7 +535,7 @@ mod tests {
             {
                 Pushed::Segment(segment) => closed.push(segment),
                 Pushed::Nothing => {}
-                Pushed::ParametersChanged => panic!("nothing changed"),
+                Pushed::ParametersChanged | Pushed::ClockJumped => panic!("nothing changed"),
             }
         }
         assert_eq!(closed.len(), 2, "closed at frames 3 and 6");
@@ -595,6 +620,67 @@ mod tests {
         let segment = segmenter.flush().unwrap().expect("one long segment");
         assert_eq!(segment.start_timestamp, 0);
         assert_eq!(segment.sequence, 0);
+    }
+
+    #[test]
+    fn a_clock_that_jumps_back_is_a_break_not_a_segment_that_never_ends() {
+        // The real NVR on 2026-12-07: one segment held three hours, 3.4 GB,
+        // keyframes every second and a quarter, because a segment closes on
+        // a keyframe four seconds after its first frame and the stream's
+        // clock never got four seconds past it again.
+        let mut segmenter = Segmenter::new(Duration::from_millis(100)).unwrap();
+        let parameters = parameters();
+        segmenter.push(&frame(0, true), Some(&parameters)).unwrap();
+        segmenter.push(&frame(1, false), Some(&parameters)).unwrap();
+
+        let mut back = frame(2, true);
+        back.timestamp -= 3 * 3600 * 90_000;
+        assert!(matches!(
+            segmenter.push(&back, Some(&parameters)).unwrap(),
+            Pushed::ClockJumped
+        ));
+        assert_eq!(segmenter.pending_frames(), 2, "the frame was not taken");
+    }
+
+    #[test]
+    fn a_frame_a_little_earlier_than_the_last_is_not_a_jump() {
+        // Presentation order is not decode order once there are B-frames,
+        // so a frame a few frame-times early is ordinary.
+        let mut segmenter = Segmenter::new(Duration::from_secs(10)).unwrap();
+        let parameters = parameters();
+        segmenter.push(&frame(0, true), Some(&parameters)).unwrap();
+        segmenter.push(&frame(3, false), Some(&parameters)).unwrap();
+        assert!(matches!(
+            segmenter.push(&frame(1, false), Some(&parameters)).unwrap(),
+            Pushed::Nothing
+        ));
+    }
+
+    #[test]
+    fn a_segment_is_closed_by_size_when_the_clock_does_not_advance() {
+        // Whatever the timestamps say, a segment may not grow without bound:
+        // the ring budget and the disk under it are only as safe as the
+        // largest segment.
+        let mut segmenter = Segmenter::new(Duration::from_secs(4)).unwrap();
+        let parameters = parameters();
+        let megabyte = vec![0_u8; 1024 * 1024];
+        let mut closed = Vec::new();
+        for index in 0..(2 * MAX_SEGMENT_BYTES / megabyte.len()) as i64 {
+            let mut frame = frame(index, index % 4 == 0);
+            frame.timestamp = 0;
+            frame.data = Bytes::from(megabyte.clone());
+            if let Pushed::Segment(segment) = segmenter.push(&frame, Some(&parameters)).unwrap() {
+                closed.push(segment);
+            }
+        }
+        assert!(!closed.is_empty(), "a stalled clock held the segment open");
+        for segment in &closed {
+            assert!(
+                segment.bytes.len() <= MAX_SEGMENT_BYTES + 4 * megabyte.len() + 64 * 1024,
+                "a segment of {} bytes",
+                segment.bytes.len()
+            );
+        }
     }
 
     #[test]

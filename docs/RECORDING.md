@@ -136,6 +136,20 @@ Segments are renamed into place, so a reader never sees half of one.
   NVR went away a second time at 10:42Z on the 6th — still not accepting a
   TCP connection three hours later, while the internet answered. So of the
   day, about nineteen and a half hours were there to record, and were.
+- **The second night found the worst bug yet.** After the NVR ended the
+  stream at 04:31Z on the 7th and was dialled again, the ring wrote one
+  segment for three hours: 3.4 GB against the 512 MiB budget, with
+  everything older deleted to make room and the minutes either side of
+  two outages lost with it, because an unfinished segment is not on disk
+  to keep. Its keyframes were all there. A segment closes on a keyframe
+  once the stream's clock is four seconds past its first frame, so the
+  clock either went back or stood still; which one cannot be read back out
+  of the file. Both are handled now: a clock going back more than a second
+  ends the segment and starts a new timeline placed after the old one, and
+  a segment closes on the next keyframe past 32 MiB whatever the clock
+  says. Tested with a clock that goes back three hours and one that never
+  moves; not yet met again on the NVR, whose clock did it once in two
+  days.
 - **Schedules** have been run across a daylight-saving change, both against
   the IANA database compiled into the tests and against the machine's own
   (`make check-dst`). That found a real bug: the window was worked out by

@@ -109,6 +109,13 @@ struct InitDescription {
 struct Run {
     origin: Option<(i64, DateTime<Utc>)>,
     init: Option<String>,
+    /// Where the run before this one ended, when this one follows it in the
+    /// same session: a new timeline may not start inside the old one.
+    not_before: Option<DateTime<Utc>>,
+    /// Where this run's last segment ended. A segment never starts before
+    /// it, whatever its timestamp says: a clock that stands still would
+    /// otherwise put every segment on the same instant, under the same name.
+    last_end: Option<DateTime<Utc>>,
 }
 
 /// One camera's ring buffer.
@@ -188,6 +195,26 @@ impl Ring {
                     self.store(&mut segmenter, segment, &mut run)?;
                     self.prune()?;
                 }
+                Pushed::ClockJumped => {
+                    // The camera's clock went back. What is held is one
+                    // timeline and the frame another, so close the one and
+                    // start the other, placed after it.
+                    if let Some(segment) = segmenter.flush()? {
+                        self.store(&mut segmenter, segment, &mut run)?;
+                    }
+                    warn!(dir = %self.dir.display(), "the camera's clock went back; starting a new timeline");
+                    segmenter = Segmenter::new(SEGMENT_DURATION)?;
+                    run = Run {
+                        not_before: run.last_end,
+                        ..Run::default()
+                    };
+                    // A fresh segmenter takes only a keyframe, so video up to
+                    // the next one is lost: it could not be decoded anyway.
+                    if let Pushed::Segment(segment) = segmenter.push(&frame, parameters.as_ref())? {
+                        self.store(&mut segmenter, segment, &mut run)?;
+                    }
+                    self.prune()?;
+                }
                 Pushed::ParametersChanged => {
                     // The stream changed shape: what came before decodes with
                     // one init and what comes after with another, so this
@@ -203,7 +230,7 @@ impl Ring {
                     // of each other. Only the init has to change.
                     run.init = None;
                     match segmenter.push(&frame, parameters.as_ref())? {
-                        Pushed::ParametersChanged => {
+                        Pushed::ParametersChanged | Pushed::ClockJumped => {
                             return Err(anyhow!("a frame changed parameters against itself"));
                         }
                         Pushed::Segment(segment) => {
@@ -239,10 +266,14 @@ impl Ring {
             .clock_rate()
             .ok_or_else(|| anyhow!("missing RTP clock rate"))?;
         let duration_ms = ticks_to_ms(segment.duration_ticks, clock_rate);
-        let (first_timestamp, wall_clock) = *run.origin.get_or_insert((
-            segment.start_timestamp,
-            Utc::now() - chrono::Duration::milliseconds(duration_ms as i64),
-        ));
+        let not_before = run.not_before;
+        let (first_timestamp, wall_clock) = *run.origin.get_or_insert_with(|| {
+            let started = Utc::now() - chrono::Duration::milliseconds(duration_ms as i64);
+            (
+                segment.start_timestamp,
+                not_before.map_or(started, |floor| started.max(floor)),
+            )
+        });
         let init = match &run.init {
             Some(init) => init.clone(),
             None => {
@@ -274,14 +305,16 @@ impl Ring {
                 .max(0) as u64,
             clock_rate,
         );
+        let placed = wall_clock + chrono::Duration::milliseconds(offset_ms as i64);
         let stored = StoredSegment {
-            start: wall_clock + chrono::Duration::milliseconds(offset_ms as i64),
+            start: run.last_end.map_or(placed, |end| placed.max(end)),
             duration_ms,
             init,
             path: PathBuf::new(),
         };
         let path = self.dir.join(stored.file_name());
         self.write_making_room(&path, &segment.bytes)?;
+        run.last_end = Some(stored.end());
         Ok(StoredSegment { path, ..stored })
     }
 
@@ -773,6 +806,87 @@ mod tests {
             covered >= 5_000,
             "only {covered} ms of six seconds survived"
         );
+    }
+
+    /// The real NVR on 2026-12-07 wrote one segment for three hours, 3.4 GB
+    /// against a 512 MiB budget, and the ring deleted everything else to make
+    /// room for it. A clock that jumps back must cost one short segment and a
+    /// new timeline, not the ring.
+    #[tokio::test]
+    async fn a_camera_clock_that_jumps_back_hours_keeps_segments_short_and_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Ring::open(dir.path(), "camera-1", 64 * 1024 * 1024).unwrap();
+        let stop = tokio::sync::Notify::new();
+        let three_hours = 3 * 3600 * 90_000;
+        let mut source = ScriptedSource {
+            frames: frames(1000)
+                .into_iter()
+                .map(|mut frame| {
+                    if frame.timestamp >= 110 * 3_600 {
+                        frame.timestamp -= three_hours;
+                    }
+                    frame
+                })
+                .collect(),
+            parameters: Some(parameters(640)),
+        };
+        ring.record(&mut source, &stop).await.unwrap();
+
+        let segments = ring.segments().unwrap();
+        let longest = segments.iter().map(|s| s.duration_ms).max().unwrap();
+        assert!(longest <= 8_000, "a segment of {longest} ms");
+        let covered: u64 = segments.iter().map(|s| s.duration_ms).sum();
+        assert!(covered >= 36_000, "only {covered} ms of forty seconds kept");
+        for pair in segments.windows(2) {
+            assert!(
+                pair[1].start >= pair[0].end() - chrono::Duration::milliseconds(50),
+                "{:?} overlaps {:?}",
+                pair[1].start,
+                pair[0].end()
+            );
+        }
+    }
+
+    /// A clock that stands still is closed by size rather than by time, and
+    /// every one of those segments starts at the same timestamp. Placed by
+    /// the timestamp alone they all landed on the same instant, and two of
+    /// the same length had the same name, so each overwrote the last.
+    #[tokio::test]
+    async fn a_camera_clock_that_stands_still_keeps_every_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Ring::open(dir.path(), "camera-1", 512 * 1024 * 1024).unwrap();
+        let stop = tokio::sync::Notify::new();
+        let frame_bytes = 1024 * 1024;
+        let count = (3 * crate::segmenter::MAX_SEGMENT_BYTES / frame_bytes) as i64;
+        let mut source = ScriptedSource {
+            frames: frames(count)
+                .into_iter()
+                .map(|mut frame| {
+                    frame.timestamp = 0;
+                    frame.keyframe = frame.new_parameters || frame.data.len() % 2 == 0;
+                    frame.data = Bytes::from(vec![0_u8; frame_bytes]);
+                    frame
+                })
+                .collect(),
+            parameters: Some(parameters(640)),
+        };
+        ring.record(&mut source, &stop).await.unwrap();
+
+        let segments = ring.segments().unwrap();
+        let kept: u64 = segments
+            .iter()
+            .map(|s| std::fs::metadata(&s.path).unwrap().len())
+            .sum();
+        assert!(
+            kept as usize >= count as usize * frame_bytes * 9 / 10,
+            "{} of {} bytes survived in {} segments",
+            kept,
+            count as usize * frame_bytes,
+            segments.len()
+        );
+        for pair in segments.windows(2) {
+            assert!(pair[1].start >= pair[0].end(), "segments overlap");
+        }
     }
 
     #[tokio::test]
