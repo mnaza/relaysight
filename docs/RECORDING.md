@@ -203,8 +203,15 @@ Segments are renamed into place, so a reader never sees half of one.
   05:52:28Z and 09:51:31Z, the recorder was still backing off and resumed
   at 05:55:00Z and 09:53:41Z, and the minutes kept started at 05:55:01Z
   and 09:53:42Z — a full minute each, where the old rule would have kept
-  the gap. All six of that night's clips are in the archive; none has been
-  played in a browser.
+  the gap. All six of that night's clips are in the archive, and the last
+  of them played to its end in Firefox, 62.58 seconds from zero. It also
+  showed what "decodes cleanly" does not: it holds a frame and a half a
+  second where the camera runs at 25. After its outages that morning the
+  NVR sent keyframes only, four to a 4.8-second segment, for most of the
+  next eight hours, and went back to the whole stream at about 14:11Z on
+  its own. The ring kept what it was sent; whether the NVR dropped the
+  rest for a slow uplink or for a reader it thought was slow has not been
+  caught yet, because nothing was watching the socket while it happened.
 - **Plugin-driven keeps** have run against a plugin that always sees a person.
   No real detector has ever driven one.
 - **A filesystem has actually been filled.** `make check-ring-full` mounts an
