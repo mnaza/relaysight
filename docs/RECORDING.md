@@ -182,8 +182,12 @@ Segments are renamed into place, so a reader never sees half of one.
   take all of it. It is counted back from where the camera's ring ends now,
   as long as that is within five minutes of noticing; a ring whose newest
   video is older was not recording when the camera went quiet, and the
-  keep falls back to the moment it was noticed. That is tested, and has not
-  yet met a second real outage. The minute after it came back was kept
+  keep falls back to the moment it was noticed. That met the NVR three
+  times in the night of the 7th to the 8th: the probe noticed 30 to 50
+  seconds after the last frame, and each of the three clips still ended on
+  that frame and held a full minute — 18:16:00Z to 18:17:02Z for an
+  outage the probe saw at 18:17:51Z, where the old rule would have kept
+  about eleven seconds. The minute after it came back was kept
   at 13:20Z, the recorder having redialled a minute before the probe
   noticed. The next comeback found the other order: the probe saw the
   camera answer at 17:45:52Z, the recorder was between dials until
@@ -194,7 +198,13 @@ Segments are renamed into place, so a reader never sees half of one.
   again: the recorder redialled at 14:57:22Z, the probe saw the camera
   answer fourteen seconds later, and the minute kept ran from 14:57:42Z to
   14:58:44Z — a full minute of video, starting from the probe's pass
-  rather than from the first frame back, which is the rule.
+  rather than from the first frame back, which is the rule. The same
+  night then gave the other order twice: the probe saw the camera at
+  05:52:28Z and 09:51:31Z, the recorder was still backing off and resumed
+  at 05:55:00Z and 09:53:41Z, and the minutes kept started at 05:55:01Z
+  and 09:53:42Z — a full minute each, where the old rule would have kept
+  the gap. All six of that night's clips are in the archive; none has been
+  played in a browser.
 - **Plugin-driven keeps** have run against a plugin that always sees a person.
   No real detector has ever driven one.
 - **A filesystem has actually been filled.** `make check-ring-full` mounts an
